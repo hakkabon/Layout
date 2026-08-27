@@ -48,9 +48,8 @@ jobs:
           zip -r ../../Layout.xcframework.zip Layout.xcframework
           cd ../..
 
-      - name: Extract Generated Swift Bindings
+      - name: Stage Generated Swift Bindings
         run: |
-          # Debug: Check if bindings directory exists and what it contains
           if [ -d "RustLayout/bindings/swift" ]; then
             echo "Contents of RustLayout/bindings/swift:"
             ls -la RustLayout/bindings/swift/
@@ -59,13 +58,11 @@ jobs:
             exit 1
           fi
           
-          # Check if there are any .swift files
           if ! ls RustLayout/bindings/swift/*.swift 1> /dev/null 2>&1; then
             echo "ERROR: No .swift files found in RustLayout/bindings/swift/"
             exit 1
           fi
           
-          # Keep track of the generated Swift file name so we can commit it to the Swift repo
           mkdir -p staging_swift
           cp RustLayout/bindings/swift/*.swift staging_swift/
           
@@ -81,34 +78,22 @@ jobs:
 
       - name: Auto-Update Swift-Layout Repository
         run: |
-          # 1. Capture the raw git tag from Rust (e.g., v0.0.1)
           RUST_TAG=${GITHUB_REF#refs/tags/}
-          
-          # 2. Strip the leading 'v' to make it a valid Swift SemVer string (e.g., 0.0.1)
           SWIFT_VERSION=${RUST_TAG#v}
-          
-          # 3. Construct the release download URL
-          DOWNLOAD_URL="https://github.com/hakkabon/Layout/releases/download/${RUST_TAG}/Layout.xcframework.zip"
-          
-          # 4. Compute the cryptographic SHA256 checksum needed by Swift PM
-          CHECKSUM=$(swift package compute-checksum Layout.xcframework.zip)
-          
-          # 5. Clone the destination Swift wrapper repository
+
           git clone https://x-access-token:${{ secrets.SWIFT_REPO_ACCESS_TOKEN }}@github.com/${{ env.SWIFT_REPO }}.git swift-repo-dir
-          
-          # 6. Copy the freshly generated UniFFI Swift binding source file into the Swift repo
-          cp staging_swift/*.swift swift-repo-dir/Sources/SwiftLayout/
-          
           cd swift-repo-dir
-          
-          # 7. Rewrite the target URL and Checksum with the full repository release path
-          sed -i '' "s@url: \".*\"@url: \"${DOWNLOAD_URL}\"@g" Package.swift
-          sed -i '' "s@checksum: \".*\"@checksum: \"${CHECKSUM}\"@g" Package.swift
-          
-          # 8. Commit changes and tag the Swift repository using SWIFT_VERSION
+
+          # Swift-Layout owns its package structure. Layout supplies only the
+          # immutable release tag, binary archive, and generated bindings.
+          ./Scripts/update-native-release.sh \
+            "$RUST_TAG" \
+            ../Layout.xcframework.zip \
+            ../staging_swift
+
           git config --global user.name "Hakkabon Rust CI"
           git config --global user.email "ci@hakkabon.dev"
-          git add Package.swift Sources/SwiftLayout/
+          git add --all
           git commit -m "chore: automated sync for native version ${SWIFT_VERSION}"
           
           git tag ${SWIFT_VERSION}

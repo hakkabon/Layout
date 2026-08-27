@@ -217,6 +217,16 @@ layout_engine = { path = "...", features = ["serde"] }
 
 Useful as a quick JSON bridge to another language (e.g. serialize a `LayoutGraph` + `Vec<EdgeRoute>` to JSON and decode it into `Codable` structs on the Swift side) before committing to a binding generator, or as a format for golden-file tests.
 
+## Swift Release Boundary
+
+Tagged releases build `Layout.xcframework.zip` plus the generated UniFFI Swift
+source and publish the archive. The release workflow then passes only the Rust
+tag, archive, and generated-source directory to `Swift-Layout`'s
+`Scripts/update-native-release.sh` interface. `Swift-Layout` owns where those
+inputs live in its source tree and how its binary target URL and checksum are
+represented; this repository does not rewrite the Swift package manifest or
+copy files into package-internal paths directly.
+
 ## License
 
 MIT License - see LICENSE file for details.
