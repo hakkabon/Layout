@@ -74,6 +74,40 @@ pub fn order_layers(graph: &mut LayoutGraph, ranks: &mut RankSystem, sweeps: usi
     Ok(())
 }
 
+/// Orders a two-rank graph until crossings stop improving or `max_iterations`
+/// full down/up iterations have run. The best deterministic ordering is kept.
+pub fn order_bipartite_layers(
+    graph: &mut LayoutGraph,
+    ranks: &mut RankSystem,
+    max_iterations: usize,
+) -> Result<(), LayoutError> {
+    if ranks.layers.len() != 2 {
+        return Err(LayoutError::InvalidBipartiteRankCount(ranks.layers.len()));
+    }
+
+    let mut best_layers = ranks.layers.clone();
+    let mut best_crossings = count_total_crossings(graph, ranks);
+
+    for _ in 0..max_iterations {
+        order_layers(graph, ranks, 2)?;
+        let crossings = count_total_crossings(graph, ranks);
+        if crossings < best_crossings {
+            best_crossings = crossings;
+            best_layers = ranks.layers.clone();
+        } else {
+            break;
+        }
+    }
+
+    ranks.layers = best_layers;
+    for layer in &ranks.layers {
+        for (order, &node_id) in layer.iter().enumerate() {
+            graph.nodes[node_id].order = Some(order);
+        }
+    }
+    Ok(())
+}
+
 fn reorder_layer_by_barycenter(
     graph: &mut LayoutGraph,
     ranks: &mut RankSystem,
@@ -176,10 +210,21 @@ pub fn count_total_crossings(graph: &LayoutGraph, ranks: &RankSystem) -> usize {
         let mut segments: Vec<(usize, usize)> = Vec::new();
         for edge in &graph.edges {
             let from_rank = graph.nodes[edge.from].rank.unwrap();
-            if from_rank == layer_idx {
-                let u_pos = upper.iter().position(|&n| n == edge.from).unwrap();
-                let l_pos = lower.iter().position(|&n| n == edge.to).unwrap();
-                segments.push((u_pos, l_pos));
+            let to_rank = graph.nodes[edge.to].rank.unwrap();
+            if from_rank == layer_idx && to_rank == layer_idx + 1 {
+                if let (Some(u_pos), Some(l_pos)) = (
+                    upper.iter().position(|&n| n == edge.from),
+                    lower.iter().position(|&n| n == edge.to),
+                ) {
+                    segments.push((u_pos, l_pos));
+                }
+            } else if to_rank == layer_idx && from_rank == layer_idx + 1 {
+                if let (Some(u_pos), Some(l_pos)) = (
+                    upper.iter().position(|&n| n == edge.to),
+                    lower.iter().position(|&n| n == edge.from),
+                ) {
+                    segments.push((u_pos, l_pos));
+                }
             }
         }
 
@@ -298,5 +343,32 @@ mod tests {
 
         order_layers(&mut graph, &mut ranks, 4).unwrap();
         assert_eq!(count_total_crossings(&graph, &ranks), 0);
+    }
+
+    #[test]
+    fn bipartite_ordering_converges_to_best_deterministic_order() {
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1), node(2), node(3)],
+            edges: vec![
+                LayoutEdge { from: 0, to: 3, reversed: false, label_size: None },
+                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+            ],
+        };
+        for id in 0..2 {
+            graph.nodes[id].rank = Some(0);
+            graph.nodes[id].order = Some(id);
+        }
+        for id in 2..4 {
+            graph.nodes[id].rank = Some(1);
+            graph.nodes[id].order = Some(id - 2);
+        }
+        let mut ranks = RankSystem { layers: vec![vec![0, 1], vec![2, 3]] };
+
+        order_bipartite_layers(&mut graph, &mut ranks, 8).unwrap();
+        let first = ranks.layers.clone();
+        assert_eq!(count_total_crossings(&graph, &ranks), 0);
+
+        order_bipartite_layers(&mut graph, &mut ranks, 8).unwrap();
+        assert_eq!(ranks.layers, first);
     }
 }

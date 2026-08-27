@@ -19,11 +19,25 @@
 //!   their positions are already folded into each route's waypoints.
 
 use crate::{
-    assign_coordinates, assign_ranks, break_cycles, insert_dummy_nodes, order_layers,
+    assign_coordinates, assign_ranks_constrained, break_cycles, insert_dummy_nodes,
+    order_bipartite_layers, order_layers,
     route_edges, CoordAlgorithm, CoordConfig, EdgeChain, LayoutDirection, LayoutEdge, LayoutError,
-    LayoutGraph, LayoutNode, NodeId, NodeType, RoutingStyle,
+    LayoutGraph, LayoutNode, NodeId, NodeType, RankConstraint, RoutingStyle,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const MAX_EXPLICIT_RANK: u32 = 1_000_000;
+const DEFAULT_BIPARTITE_ITERATIONS: u32 = 8;
+const MAX_BIPARTITE_ITERATIONS: u32 = 256;
+
+/// Whether a rank hint is flexible guidance or an exact requirement.
+#[derive(Debug, Clone, Copy, uniffi::Enum)]
+pub enum FfiRankConstraint {
+    /// Preserve the hinted rank when possible, but move later if required.
+    Preferred,
+    /// Require the exact hinted rank and reject infeasible graphs.
+    Pinned,
+}
 
 /// A single node, keyed by the caller's own opaque id (not necessarily
 /// dense or zero-based — see the module docs for why).
@@ -36,11 +50,17 @@ pub struct FfiNode {
     pub width: f32,
     /// Visual height, used by coordinate assignment's separation math.
     pub height: f32,
+    /// Optional requested rank.
+    pub rank_hint: Option<u32>,
+    /// Interpretation of `rank_hint` when it is present.
+    pub rank_constraint: FfiRankConstraint,
 }
 
 /// A single edge, referencing nodes by the caller's own opaque ids.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiEdge {
+    /// Stable caller-assigned edge identity, echoed in `FfiEdgeRoute`.
+    pub id: u64,
     /// Source node's caller-assigned id.
     pub from: u64,
     /// Target node's caller-assigned id.
@@ -208,11 +228,15 @@ pub struct FfiPosition {
     pub x: f32,
     /// Assigned y coordinate.
     pub y: f32,
+    /// Assigned, uncompressed rank number.
+    pub rank: u32,
 }
 
 /// A single edge's final routed path, keyed by the caller's own ids.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiEdgeRoute {
+    /// Stable caller-assigned identity from `FfiEdge::id`.
+    pub id: u64,
     /// Source node's caller-assigned id, as given in `FfiEdge::from`.
     pub from: u64,
     /// Target node's caller-assigned id, as given in `FfiEdge::to`.
@@ -240,13 +264,13 @@ pub struct FfiEdgeRoute {
 pub struct FfiLayoutResult {
     /// Every input node's final position, keyed by the caller's own id.
     pub positions: Vec<FfiPosition>,
-    /// Every input edge's final routed path (excluding self-loops — see
-    /// `self_loops` below).
+    /// Every input edge's final routed path, including self-loops.
     pub routes: Vec<FfiEdgeRoute>,
-    /// Self-loop edges extracted before layout (see module docs).
+    /// Original self-loop records, retained as convenient metadata in
+    /// addition to their routed entries in `routes`.
     pub self_loops: Vec<FfiEdge>,
     /// The graph's overall bounding box, accounting for each node's real
-    /// width/height.
+    /// width/height and every route waypoint.
     pub bounds: FfiRect,
 }
 
@@ -292,7 +316,91 @@ pub fn layout(
     config: FfiConfig,
 ) -> Result<FfiLayoutResult, FfiLayoutError> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_pipeline(nodes, edges, &config)
+        run_pipeline(nodes, edges, &config, true, None)
+    }))
+    .unwrap_or_else(|_| {
+        Err(FfiLayoutError::Internal(
+            "layout engine panicked; this is a bug — please report it".to_string(),
+        ))
+    })
+}
+
+/// Lays out a validated bipartite graph with the first partition pinned to
+/// rank 0 and the second pinned to rank 1. Cycle breaking is deliberately
+/// bypassed; edges are normalized from the first partition to the second.
+/// Set `directed` to preserve directed edge orientation instead.
+/// `max_iterations == 0` selects the default cap of eight full iterations.
+#[uniffi::export]
+pub fn layout_bipartite(
+    mut nodes: Vec<FfiNode>,
+    mut edges: Vec<FfiEdge>,
+    partition_u: Vec<u64>,
+    partition_v: Vec<u64>,
+    directed: bool,
+    max_iterations: u32,
+    config: FfiConfig,
+) -> Result<FfiLayoutResult, FfiLayoutError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if max_iterations > MAX_BIPARTITE_ITERATIONS {
+            return Err(FfiLayoutError::InvalidGraph(format!(
+                "bipartite iteration cap exceeds the supported maximum {}",
+                MAX_BIPARTITE_ITERATIONS
+            )));
+        }
+        let node_ids: HashSet<u64> = nodes.iter().map(|node| node.id).collect();
+        if node_ids.len() != nodes.len() {
+            return Err(FfiLayoutError::InvalidGraph("duplicate node id".to_string()));
+        }
+        let u_count = partition_u.len();
+        let v_count = partition_v.len();
+        let u: HashSet<u64> = partition_u.into_iter().collect();
+        let v: HashSet<u64> = partition_v.into_iter().collect();
+        if u.len() != u_count || v.len() != v_count {
+            return Err(FfiLayoutError::InvalidGraph(
+                "a node occurs more than once in a bipartite partition".to_string(),
+            ));
+        }
+        if !u.is_disjoint(&v) {
+            return Err(FfiLayoutError::InvalidGraph(
+                "bipartite partitions overlap".to_string(),
+            ));
+        }
+        let covered: HashSet<u64> = u.union(&v).copied().collect();
+        if covered != node_ids {
+            return Err(FfiLayoutError::InvalidGraph(
+                "every node must occur exactly once in a bipartite partition".to_string(),
+            ));
+        }
+
+        for node in &mut nodes {
+            node.rank_hint = Some(if u.contains(&node.id) { 0 } else { 1 });
+            node.rank_constraint = FfiRankConstraint::Pinned;
+        }
+        for edge in &mut edges {
+            let from_u = u.contains(&edge.from);
+            let to_u = u.contains(&edge.to);
+            if from_u == to_u {
+                return Err(FfiLayoutError::InvalidGraph(format!(
+                    "edge {} connects nodes in the same bipartite partition",
+                    edge.id
+                )));
+            }
+            if !directed && !from_u {
+                std::mem::swap(&mut edge.from, &mut edge.to);
+            }
+        }
+
+        run_pipeline(
+            nodes,
+            edges,
+            &config,
+            false,
+            Some(if max_iterations == 0 {
+                DEFAULT_BIPARTITE_ITERATIONS as usize
+            } else {
+                max_iterations as usize
+            }),
+        )
     }))
     .unwrap_or_else(|_| {
         Err(FfiLayoutError::Internal(
@@ -305,9 +413,13 @@ fn run_pipeline(
     nodes: Vec<FfiNode>,
     edges: Vec<FfiEdge>,
     config: &FfiConfig,
+    break_graph_cycles: bool,
+    bipartite_iterations: Option<usize>,
 ) -> Result<FfiLayoutResult, FfiLayoutError> {
+    validate_ffi_inputs(&nodes, &edges, config)?;
     let mut id_map: HashMap<u64, NodeId> = HashMap::with_capacity(nodes.len());
     let mut external_ids: Vec<u64> = Vec::with_capacity(nodes.len());
+    let mut constraints = Vec::with_capacity(nodes.len());
     let mut graph = LayoutGraph::default();
 
     for n in &nodes {
@@ -324,9 +436,22 @@ fn run_pipeline(
         });
         id_map.insert(n.id, internal_id);
         external_ids.push(n.id);
+        constraints.push(n.rank_hint.map(|rank| match n.rank_constraint {
+            FfiRankConstraint::Preferred => RankConstraint::Preferred(rank as usize),
+            FfiRankConstraint::Pinned => RankConstraint::Pinned(rank as usize),
+        }));
     }
 
+    let mut edge_ids = HashSet::with_capacity(edges.len());
+    let mut normal_edge_ids = Vec::new();
+    let mut raw_self_loops = Vec::new();
     for e in &edges {
+        if !edge_ids.insert(e.id) {
+            return Err(FfiLayoutError::InvalidGraph(format!(
+                "duplicate edge id {}",
+                e.id
+            )));
+        }
         let from = *id_map.get(&e.from).ok_or_else(|| {
             FfiLayoutError::InvalidGraph(format!("edge references unknown node id {}", e.from))
         })?;
@@ -337,18 +462,24 @@ fn run_pipeline(
             (Some(w), Some(h)) => Some((w, h)),
             _ => None,
         };
-        graph.edges.push(LayoutEdge {
+        let layout_edge = LayoutEdge {
             from,
             to,
             reversed: false,
             label_size,
-        });
+        };
+        if from == to {
+            raw_self_loops.push((layout_edge, e.id));
+        } else {
+            graph.edges.push(layout_edge);
+            normal_edge_ids.push(e.id);
+        }
     }
 
-    let raw_self_loops = graph.extract_self_loops();
     let self_loops: Vec<FfiEdge> = raw_self_loops
         .iter()
-        .map(|e| FfiEdge {
+        .map(|(e, id)| FfiEdge {
+            id: *id,
             from: external_ids[e.from],
             to: external_ids[e.to],
             label_width: e.label_size.map(|(w, _)| w),
@@ -356,12 +487,35 @@ fn run_pipeline(
         })
         .collect();
 
-    let _reversed = break_cycles(&mut graph);
-    let mut ranks = assign_ranks(&mut graph)?;
+    if break_graph_cycles {
+        let _reversed = break_cycles(&mut graph);
+    }
+    let mut ranks = if bipartite_iterations.is_some() {
+        let mut ranks = crate::RankSystem { layers: vec![Vec::new(), Vec::new()] };
+        for (node_id, constraint) in constraints.iter().enumerate() {
+            let rank = match constraint {
+                Some(RankConstraint::Pinned(0)) => 0,
+                Some(RankConstraint::Pinned(1)) => 1,
+                _ => {
+                    return Err(FfiLayoutError::InvalidGraph(format!(
+                        "node {} lacks a valid bipartite rank",
+                        external_ids[node_id]
+                    )))
+                }
+            };
+            graph.nodes[node_id].rank = Some(rank);
+            graph.nodes[node_id].order = Some(ranks.layers[rank].len());
+            ranks.layers[rank].push(node_id);
+        }
+        ranks
+    } else {
+        assign_ranks_constrained(&mut graph, &constraints)?
+    };
     let mut chains = insert_dummy_nodes(&mut graph, &mut ranks)?;
+    let mut route_edge_ids = normal_edge_ids;
 
     // Add self-loops as explicit edge chains so route_edges generates routes for them
-    for loop_edge in raw_self_loops {
+    for (loop_edge, edge_id) in raw_self_loops {
         chains.push(EdgeChain {
             source: loop_edge.from,
             target: loop_edge.to,
@@ -370,9 +524,14 @@ fn run_pipeline(
             label_size: loop_edge.label_size,
             chain: vec![loop_edge.from],
         });
+        route_edge_ids.push(edge_id);
     }
 
-    order_layers(&mut graph, &mut ranks, config.sweeps as usize)?;
+    if let Some(iterations) = bipartite_iterations {
+        order_bipartite_layers(&mut graph, &mut ranks, iterations)?;
+    } else {
+        order_layers(&mut graph, &mut ranks, config.sweeps as usize)?;
+    }
 
     let coord_config = CoordConfig {
         h_gap: config.h_gap,
@@ -383,6 +542,13 @@ fn run_pipeline(
     };
     assign_coordinates(&mut graph, &ranks, &coord_config)?;
     let routes = route_edges(&graph, &chains, config.routing.into())?;
+    if routes.len() != route_edge_ids.len() {
+        return Err(FfiLayoutError::Internal(format!(
+            "layout produced {} routes for {} input edges",
+            routes.len(),
+            route_edge_ids.len()
+        )));
+    }
 
     let positions: Vec<FfiPosition> = graph
         .nodes
@@ -392,6 +558,7 @@ fn run_pipeline(
             id: external_ids[n.id],
             x: n.x,
             y: n.y,
+            rank: n.rank.unwrap_or(0) as u32,
         })
         .collect();
 
@@ -407,6 +574,15 @@ fn run_pipeline(
         if n.x + half_w > max_x { max_x = n.x + half_w; }
         if n.y - half_h < min_y { min_y = n.y - half_h; }
         if n.y + half_h > max_y { max_y = n.y + half_h; }
+    }
+
+    for route in &routes {
+        for &(x, y) in &route.waypoints {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
     }
 
     let bounds = if min_x.is_finite() && max_x.is_finite() {
@@ -431,7 +607,8 @@ fn run_pipeline(
 
     let ffi_routes: Vec<FfiEdgeRoute> = routes
         .into_iter()
-        .map(|r| {
+        .zip(route_edge_ids)
+        .map(|(r, edge_id)| {
             let pts: Vec<FfiPoint> = r
                 .waypoints
                 .iter()
@@ -484,6 +661,7 @@ fn run_pipeline(
             let ffi_label_pos = r.label_pos.map(|(x, y)| FfiPoint { x, y });
 
             FfiEdgeRoute {
+                id: edge_id,
                 from: external_ids[r.source],
                 to: external_ids[r.target],
                 reversed: r.reversed,
@@ -504,21 +682,106 @@ fn run_pipeline(
     })
 }
 
+fn validate_ffi_inputs(
+    nodes: &[FfiNode],
+    edges: &[FfiEdge],
+    config: &FfiConfig,
+) -> Result<(), FfiLayoutError> {
+    if !config.h_gap.is_finite() || config.h_gap < 0.0 {
+        return Err(FfiLayoutError::InvalidGraph(
+            "horizontal gap must be finite and non-negative".to_string(),
+        ));
+    }
+    if !config.v_gap.is_finite() || config.v_gap < 0.0 {
+        return Err(FfiLayoutError::InvalidGraph(
+            "vertical gap must be finite and non-negative".to_string(),
+        ));
+    }
+    for node in nodes {
+        if !node.width.is_finite() || node.width <= 0.0
+            || !node.height.is_finite() || node.height <= 0.0
+        {
+            return Err(FfiLayoutError::InvalidGraph(format!(
+                "node {} dimensions must be finite and positive",
+                node.id
+            )));
+        }
+        if node.rank_hint.is_some_and(|rank| rank > MAX_EXPLICIT_RANK) {
+            return Err(FfiLayoutError::InvalidGraph(format!(
+                "node {} rank exceeds the supported maximum {}",
+                node.id, MAX_EXPLICIT_RANK
+            )));
+        }
+    }
+    for edge in edges {
+        match (edge.label_width, edge.label_height) {
+            (None, None) => {}
+            (Some(width), Some(height))
+                if width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0 => {}
+            (Some(_), Some(_)) => {
+                return Err(FfiLayoutError::InvalidGraph(format!(
+                    "edge {} label dimensions must be finite and positive",
+                    edge.id
+                )))
+            }
+            _ => {
+                return Err(FfiLayoutError::InvalidGraph(format!(
+                    "edge {} must provide both label dimensions or neither",
+                    edge.id
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn node(id: u64) -> FfiNode {
+        FfiNode {
+            id,
+            width: 40.0,
+            height: 20.0,
+            rank_hint: None,
+            rank_constraint: FfiRankConstraint::Preferred,
+        }
+    }
+
+    fn edge(id: u64, from: u64, to: u64) -> FfiEdge {
+        FfiEdge {
+            id,
+            from,
+            to,
+            label_height: None,
+            label_width: None,
+        }
+    }
+
+    fn config() -> FfiConfig {
+        FfiConfig {
+            h_gap: 20.0,
+            v_gap: 40.0,
+            relax_passes: 4,
+            sweeps: 4,
+            algorithm: FfiAlgorithm::BrandesKopf,
+            routing: FfiRoutingStyle::Bezier,
+            direction: FfiDirection::TopToBottom,
+        }
+    }
+
     #[test]
     fn ffi_layout_pipeline_produces_valid_result() {
         let nodes = vec![
-            FfiNode { id: 100, width: 40.0, height: 20.0 },
-            FfiNode { id: 200, width: 40.0, height: 20.0 },
-            FfiNode { id: 300, width: 40.0, height: 20.0 },
+            node(100),
+            node(200),
+            node(300),
         ];
         let edges = vec![
-            FfiEdge { from: 100, to: 200, label_height: None, label_width: None },
-            FfiEdge { from: 200, to: 300, label_height: None, label_width: None },
-            FfiEdge { from: 100, to: 100, label_height: None, label_width: None }, // self loop
+            edge(10, 100, 200),
+            edge(20, 200, 300),
+            edge(30, 100, 100), // self loop
         ];
         let config = FfiConfig {
             h_gap: 20.0,
@@ -533,11 +796,13 @@ mod tests {
         let result = layout(nodes, edges, config).unwrap();
         assert_eq!(result.positions.len(), 3);
         assert_eq!(result.self_loops.len(), 1);
+        assert_eq!(result.self_loops[0].id, 30);
         assert_eq!(result.self_loops[0].from, 100);
 
         // Self-loop should be included in routes with is_self_loop = true
         let self_loop_route = result.routes.iter().find(|r| r.is_self_loop);
         assert!(self_loop_route.is_some());
+        assert_eq!(self_loop_route.unwrap().id, 30);
         assert_eq!(self_loop_route.unwrap().from, 100);
         assert_eq!(self_loop_route.unwrap().to, 100);
 
@@ -554,11 +819,11 @@ mod tests {
     #[test]
     fn ffi_layout_left_to_right_direction() {
         let nodes = vec![
-            FfiNode { id: 1, width: 50.0, height: 30.0 },
-            FfiNode { id: 2, width: 50.0, height: 30.0 },
+            node(1),
+            node(2),
         ];
         let edges = vec![
-            FfiEdge { from: 1, to: 2, label_height: None, label_width: None },
+            edge(1, 1, 2),
         ];
         let config = FfiConfig {
             h_gap: 20.0,
@@ -577,6 +842,139 @@ mod tests {
         // In LeftToRight, node 1 is to the left of node 2 (x1 < x2)
         assert!(pos1.x < pos2.x);
     }
+
+    #[test]
+    fn ffi_preserves_assigned_ranks_and_stable_parallel_edge_ids() {
+        let mut nodes = vec![node(1), node(2)];
+        nodes[1].rank_hint = Some(3);
+        nodes[1].rank_constraint = FfiRankConstraint::Pinned;
+        let edges = vec![edge(41, 1, 2), edge(42, 1, 2)];
+
+        let result = layout(nodes, edges, config()).unwrap();
+
+        assert_eq!(result.positions.iter().find(|p| p.id == 2).unwrap().rank, 3);
+        let route_ids: HashSet<u64> = result.routes.iter().map(|route| route.id).collect();
+        assert_eq!(route_ids, HashSet::from([41, 42]));
+    }
+
+    #[test]
+    fn ffi_bounds_include_every_route_waypoint() {
+        let result = layout(vec![node(1)], vec![edge(77, 1, 1)], config()).unwrap();
+
+        let route = result.routes.iter().find(|route| route.id == 77).unwrap();
+        for point in &route.waypoints {
+            assert!(point.x >= result.bounds.min_x && point.x <= result.bounds.max_x);
+            assert!(point.y >= result.bounds.min_y && point.y <= result.bounds.max_y);
+        }
+    }
+
+    #[test]
+    fn bipartite_layout_pins_ranks_and_normalizes_edge_direction() {
+        let result = layout_bipartite(
+            vec![node(10), node(20), node(30), node(40)],
+            vec![edge(5, 30, 10), edge(6, 20, 40)],
+            vec![10, 20],
+            vec![30, 40],
+            false,
+            8,
+            config(),
+        )
+        .unwrap();
+
+        for position in &result.positions {
+            let expected = if position.id == 10 || position.id == 20 { 0 } else { 1 };
+            assert_eq!(position.rank, expected);
+        }
+        let normalized = result.routes.iter().find(|route| route.id == 5).unwrap();
+        assert_eq!((normalized.from, normalized.to), (10, 30));
+    }
+
+    #[test]
+    fn directed_bipartite_layout_preserves_edge_direction() {
+        let result = layout_bipartite(
+            vec![node(10), node(20)],
+            vec![edge(5, 20, 10)],
+            vec![10],
+            vec![20],
+            true,
+            8,
+            config(),
+        )
+        .unwrap();
+
+        let route = result.routes.iter().find(|route| route.id == 5).unwrap();
+        assert_eq!((route.from, route.to), (20, 10));
+    }
+
+    #[test]
+    fn bipartite_layout_rejects_invalid_partitions_and_same_side_edges() {
+        let overlap = layout_bipartite(
+            vec![node(1), node(2)],
+            vec![edge(1, 1, 2)],
+            vec![1, 2],
+            vec![2],
+            false,
+            8,
+            config(),
+        );
+        assert!(matches!(overlap, Err(FfiLayoutError::InvalidGraph(_))));
+
+        let same_side = layout_bipartite(
+            vec![node(1), node(2), node(3)],
+            vec![edge(9, 1, 2)],
+            vec![1, 2],
+            vec![3],
+            false,
+            8,
+            config(),
+        );
+        assert!(matches!(same_side, Err(FfiLayoutError::InvalidGraph(_))));
+    }
+
+    #[test]
+    fn bipartite_layout_accepts_empty_and_isolated_partitions() {
+        let empty = layout_bipartite(
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            false,
+            0,
+            config(),
+        )
+        .unwrap();
+        assert!(empty.positions.is_empty());
+        assert!(empty.routes.is_empty());
+
+        let isolated = layout_bipartite(
+            vec![node(1), node(2)],
+            vec![],
+            vec![1],
+            vec![2],
+            false,
+            0,
+            config(),
+        )
+        .unwrap();
+        assert_eq!(isolated.positions.len(), 2);
+        assert_eq!(isolated.positions.iter().find(|p| p.id == 1).unwrap().rank, 0);
+        assert_eq!(isolated.positions.iter().find(|p| p.id == 2).unwrap().rank, 1);
+    }
+
+    #[test]
+    fn ffi_rejects_invalid_rank_and_partial_label_dimensions() {
+        let mut invalid_rank = node(1);
+        invalid_rank.rank_hint = Some(MAX_EXPLICIT_RANK + 1);
+        assert!(matches!(
+            layout(vec![invalid_rank], vec![], config()),
+            Err(FfiLayoutError::InvalidGraph(_))
+        ));
+
+        let mut partial_label = edge(1, 1, 2);
+        partial_label.label_width = Some(20.0);
+        assert!(matches!(
+            layout(vec![node(1), node(2)], vec![partial_label], config()),
+            Err(FfiLayoutError::InvalidGraph(_))
+        ));
+    }
 }
-
-

@@ -5,7 +5,7 @@
 //! (minimum number of layers) for the layout.
 
 use std::collections::VecDeque;
-use crate::types::{LayoutGraph, LayoutError, RankSystem, NodeId, RankId};
+use crate::types::{LayoutGraph, LayoutError, RankConstraint, RankSystem, NodeId};
 
 /// Internal struct for backward compatibility - holds phase methods
 pub struct LayoutPipeline;
@@ -19,8 +19,23 @@ impl LayoutPipeline {
     /// # Errors
     /// Returns `LayoutError::CyclicGraph` if the graph contains a cycle.
     pub fn assign_ranks(graph: &mut LayoutGraph) -> Result<RankSystem, LayoutError> {
+        let constraints = vec![None; graph.nodes.len()];
+        Self::assign_ranks_constrained(graph, &constraints)
+    }
+
+    /// Assign ranks while respecting preferred and pinned node ranks.
+    pub fn assign_ranks_constrained(
+        graph: &mut LayoutGraph,
+        constraints: &[Option<RankConstraint>],
+    ) -> Result<RankSystem, LayoutError> {
         crate::validate::validate_graph(graph)?;
         let n = graph.nodes.len();
+        if constraints.len() != n {
+            return Err(LayoutError::InvalidRankConstraintCount {
+                expected: n,
+                actual: constraints.len(),
+            });
+        }
 
         // Build adjacency and in-degree counts
         let mut out_edges: Vec<Vec<NodeId>> = vec![Vec::new(); n];
@@ -51,23 +66,36 @@ impl LayoutPipeline {
             return Err(LayoutError::CyclicGraph);
         }
 
-        // Initialize all nodes to rank 0
-        for node in &mut graph.nodes {
-            node.rank = Some(0);
+        // Seed preferred and pinned ranks. Preferred ranks are lower bounds;
+        // pinned ranks are verified whenever incoming edges propagate.
+        for (node, constraint) in graph.nodes.iter_mut().zip(constraints) {
+            node.rank = Some(match constraint {
+                Some(RankConstraint::Preferred(rank) | RankConstraint::Pinned(rank)) => *rank,
+                None => 0,
+            });
         }
 
         // Longest-path relaxation: propagate ranks forward
-        let mut max_rank: RankId = 0;
         for &node_id in &topo_order {
             let current_rank = graph.nodes[node_id].rank.unwrap();
             for &successor in &out_edges[node_id] {
                 let candidate = current_rank + 1;
+                if let Some(RankConstraint::Pinned(pinned_rank)) = constraints[successor] {
+                    if candidate > pinned_rank {
+                        return Err(LayoutError::InfeasibleRankConstraint {
+                            node: successor,
+                            pinned_rank,
+                            required_rank: candidate,
+                        });
+                    }
+                }
                 if candidate > graph.nodes[successor].rank.unwrap() {
                     graph.nodes[successor].rank = Some(candidate);
                 }
-                max_rank = max_rank.max(candidate);
             }
         }
+
+        let max_rank = graph.nodes.iter().filter_map(|node| node.rank).max().unwrap_or(0);
 
         // Build the rank system layers
         let mut ranks = RankSystem {
@@ -92,6 +120,14 @@ impl LayoutPipeline {
 /// public function: assigns ranks to nodes.
 pub fn assign_ranks(graph: &mut LayoutGraph) -> Result<RankSystem, LayoutError> {
     LayoutPipeline::assign_ranks(graph)
+}
+
+/// Assigns ranks with one optional constraint per node.
+pub fn assign_ranks_constrained(
+    graph: &mut LayoutGraph,
+    constraints: &[Option<RankConstraint>],
+) -> Result<RankSystem, LayoutError> {
+    LayoutPipeline::assign_ranks_constrained(graph, constraints)
 }
 
 #[cfg(test)]
@@ -168,5 +204,69 @@ mod tests {
         assert_eq!(graph.nodes[2].rank, Some(2));
         assert_eq!(graph.nodes[3].rank, Some(3));
         assert_eq!(ranks.layers.len(), 4);
+    }
+
+    #[test]
+    fn preferred_rank_moves_when_edges_require_it() {
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1), node(2)],
+            edges: vec![
+                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
+                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+            ],
+        };
+        let constraints = vec![
+            Some(RankConstraint::Preferred(3)),
+            Some(RankConstraint::Preferred(0)),
+            None,
+        ];
+
+        let ranks = assign_ranks_constrained(&mut graph, &constraints).unwrap();
+
+        assert_eq!(graph.nodes[0].rank, Some(3));
+        assert_eq!(graph.nodes[1].rank, Some(4));
+        assert_eq!(graph.nodes[2].rank, Some(5));
+        assert_eq!(ranks.layers.len(), 6);
+        assert!(ranks.layers[0].is_empty());
+        assert!(ranks.layers[1].is_empty());
+        assert!(ranks.layers[2].is_empty());
+    }
+
+    #[test]
+    fn feasible_pinned_rank_is_preserved_without_compressing_empty_layers() {
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1)],
+            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+        };
+        let constraints = vec![None, Some(RankConstraint::Pinned(4))];
+
+        let ranks = assign_ranks_constrained(&mut graph, &constraints).unwrap();
+
+        assert_eq!(graph.nodes[1].rank, Some(4));
+        assert_eq!(ranks.layers.len(), 5);
+        assert!(ranks.layers[1].is_empty());
+        assert!(ranks.layers[2].is_empty());
+        assert!(ranks.layers[3].is_empty());
+    }
+
+    #[test]
+    fn infeasible_pinned_rank_returns_a_specific_error() {
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1), node(2)],
+            edges: vec![
+                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
+                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+            ],
+        };
+        let constraints = vec![None, None, Some(RankConstraint::Pinned(1))];
+
+        assert_eq!(
+            assign_ranks_constrained(&mut graph, &constraints).unwrap_err(),
+            LayoutError::InfeasibleRankConstraint {
+                node: 2,
+                pinned_rank: 1,
+                required_rank: 2,
+            }
+        );
     }
 }

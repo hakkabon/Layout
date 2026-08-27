@@ -172,6 +172,24 @@ pub enum LayoutError {
     /// `assign_ranks` to have already run) encountered a node with `rank
     /// == None`.
     MissingRank(NodeId),
+    /// The constrained-rank array did not contain exactly one entry per node.
+    InvalidRankConstraintCount {
+        /// Number of graph nodes.
+        expected: usize,
+        /// Number of supplied constraints.
+        actual: usize,
+    },
+    /// A node pinned to an exact rank conflicts with an edge constraint.
+    InfeasibleRankConstraint {
+        /// The pinned node.
+        node: NodeId,
+        /// Exact rank requested by the caller.
+        pinned_rank: RankId,
+        /// Minimum rank required by incoming edges.
+        required_rank: RankId,
+    },
+    /// The specialized bipartite reducer requires exactly two ranks.
+    InvalidBipartiteRankCount(usize),
 }
 
 impl std::fmt::Display for LayoutError {
@@ -193,11 +211,33 @@ impl std::fmt::Display for LayoutError {
                 f,
                 "node {id} has no rank assigned; call assign_ranks before this phase"
             ),
+            LayoutError::InvalidRankConstraintCount { expected, actual } => write!(
+                f,
+                "expected {expected} rank constraints, received {actual}"
+            ),
+            LayoutError::InfeasibleRankConstraint { node, pinned_rank, required_rank } => write!(
+                f,
+                "node {node} is pinned to rank {pinned_rank}, but graph edges require rank {required_rank} or later"
+            ),
+            LayoutError::InvalidBipartiteRankCount(actual) => write!(
+                f,
+                "bipartite crossing reduction requires exactly 2 ranks, received {actual}"
+            ),
         }
     }
 }
 
 impl std::error::Error for LayoutError {}
+
+/// Caller-supplied guidance for constrained rank assignment.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RankConstraint {
+    /// Start at this rank, but move later when edge constraints require it.
+    Preferred(RankId),
+    /// Require this exact rank or return [`LayoutError::InfeasibleRankConstraint`].
+    Pinned(RankId),
+}
 
 /// Layout direction.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -321,4 +361,3 @@ pub type CoordinateConfig = crate::coordinates::CoordConfig;
 pub use crate::coordinates::{CoordConfig, CoordAlgorithm};
 // Re-export LayoutPipeline for backward compatibility
 pub use crate::ranks::LayoutPipeline;
-

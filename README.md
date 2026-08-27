@@ -227,6 +227,25 @@ inputs live in its source tree and how its binary target URL and checksum are
 represented; this repository does not rewrite the Swift package manifest or
 copy files into package-internal paths directly.
 
+## UniFFI Layout Contract
+
+The `ffi` feature exports two batched entry points:
+
+- `layout` performs hierarchical layout with cycle breaking. Each `FfiNode`
+  may carry a `Preferred` or exact `Pinned` rank hint. Preferred ranks move
+  later when edges require it; infeasible pinned ranks return an input error.
+- `layout_bipartite` validates complete, disjoint partitions, rejects same-side
+  edges, normalizes undirected cross-partition edges (while preserving directed
+  edge orientation), pins the partitions to ranks 0 and 1, and applies
+  deterministic crossing reduction with early stopping and a configurable
+  iteration cap (zero selects the default of eight).
+
+`FfiPosition` reports the assigned, uncompressed rank. `FfiEdgeRoute` echoes a
+stable caller-provided edge ID and includes explicit line/cubic segments,
+reversal state, arrowhead geometry, self-loop geometry, and an obstacle-free
+label position. Result bounds include normal-node extents and every route
+waypoint.
+
 ## License
 
 MIT License - see LICENSE file for details.
