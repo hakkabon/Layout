@@ -308,7 +308,10 @@ pub struct EdgeChain {
     /// Optional label width/height, mirrored from the originating
     /// [`LayoutEdge::label_size`], for obstacle-free label placement.
     pub label_size: Option<(f32, f32)>,
-    /// All waypoint nodes in order: [source, dummy₁, dummy₂, …, target].
+    /// All waypoint nodes in layout order: `[from, dummy₁, dummy₂, …, to]`,
+    /// where `from`/`to` are the endpoints after cycle breaking. For a
+    /// reversed edge this runs opposite to [`Self::source`] →
+    /// [`Self::target`].
     pub chain: Vec<NodeId>,
 }
 
@@ -338,7 +341,8 @@ pub struct EdgeRoute {
     pub reversed: bool,
     /// Whether this route represents a self-loop.
     pub is_self_loop: bool,
-    /// Waypoints from source to target.
+    /// Waypoints in the caller's original source-to-target direction, even
+    /// when [`Self::reversed`] is true.
     /// - Straight:    exactly 2 points (source attachment, target attachment).
     /// - Orthogonal:  polyline starting at source attachment and ending at target attachment (>= 2 points).
     /// - Bezier:      cubic bezier quadruples packed as (P0, C1, C2, P1, C1', C2', P2, …)

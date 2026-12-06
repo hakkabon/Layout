@@ -241,8 +241,9 @@ pub struct FfiEdgeRoute {
     pub from: u64,
     /// Target node's caller-assigned id, as given in `FfiEdge::to`.
     pub to: u64,
-    /// True if this edge was reversed by cycle breaking; draw the
-    /// arrowhead at the `from` end rather than the `to` end.
+    /// True if this edge was reversed for layout. Informational only:
+    /// `waypoints`, `segments`, and `arrowhead` are already in the caller's
+    /// original `from` → `to` orientation, with the arrowhead at `to`.
     pub reversed: bool,
     /// Whether this route represents a self-loop (`from == to`).
     pub is_self_loop: bool,
@@ -855,6 +856,45 @@ mod tests {
         assert_eq!(result.positions.iter().find(|p| p.id == 2).unwrap().rank, 3);
         let route_ids: HashSet<u64> = result.routes.iter().map(|route| route.id).collect();
         assert_eq!(route_ids, HashSet::from([41, 42]));
+    }
+
+    #[test]
+    fn ffi_reversed_route_is_emitted_in_original_direction() {
+        let cfg = FfiConfig {
+            routing: FfiRoutingStyle::Straight,
+            ..config()
+        };
+        let result = layout(
+            vec![node(1), node(2)],
+            vec![edge(10, 1, 2), edge(12, 2, 1)],
+            cfg,
+        )
+        .unwrap();
+
+        let forward = result.routes.iter().find(|route| route.id == 10).unwrap();
+        let reversed = result.routes.iter().find(|route| route.id == 12).unwrap();
+        assert_eq!((reversed.from, reversed.to), (2, 1));
+        assert!(reversed.reversed);
+
+        let top = result.positions.iter().find(|pos| pos.id == 1).unwrap();
+        let bottom = result.positions.iter().find(|pos| pos.id == 2).unwrap();
+        assert!(top.y < bottom.y);
+
+        // The forward edge leaves node 1 at its bottom and enters node 2
+        // at its top.
+        assert_eq!(forward.waypoints.first().unwrap().y, top.y + 10.0);
+        assert_eq!(forward.waypoints.last().unwrap().y, bottom.y - 10.0);
+
+        // The reversed edge is emitted in its original 2 -> 1 direction:
+        // it leaves node 2 at its top and enters node 1 at its bottom.
+        assert_eq!(reversed.waypoints.first().unwrap().y, bottom.y - 10.0);
+        assert_eq!(reversed.waypoints.last().unwrap().y, top.y + 10.0);
+
+        let arrowhead = reversed.arrowhead.as_ref().unwrap();
+        let last = reversed.waypoints.last().unwrap();
+        assert_eq!((arrowhead.tip.x, arrowhead.tip.y), (last.x, last.y));
+        assert_eq!(arrowhead.tip.y, top.y + 10.0);
+        assert!(arrowhead.angle < 0.0, "2 -> 1 flows upward, arrow must point up");
     }
 
     #[test]

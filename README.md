@@ -88,6 +88,10 @@ Computes edge routes based on node positions and edge chains. Three routing styl
 - **Orthogonal:** Right-angle polylines through dummy node midpoints
 - **Bezier:** Smooth cubic Bézier curves using Catmull-Rom conversion
 
+Waypoints always run from `EdgeRoute::source` to `EdgeRoute::target`, including
+for edges reversed by cycle breaking, and the arrowhead sits at `target`. The
+route's `reversed` flag is informational only.
+
 ## Usage Example
 
 ```rust

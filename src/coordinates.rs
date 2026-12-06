@@ -780,7 +780,19 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         let dy_total = target_node.y - source_node.y;
         let is_primarily_vertical = dy_total.abs() >= dx_total.abs();
 
-        for (i, &node_id) in chain.chain.iter().enumerate() {
+        // Walk the chain in the caller's original `source` -> `target`
+        // direction. `insert_dummy_nodes` stores it in layout order, which
+        // runs backwards for an edge that cycle breaking flipped; walking
+        // that order verbatim attaches the endpoints to the wrong sides of
+        // their nodes because `dx_total`/`dy_total` use the original
+        // direction.
+        let chain_len = chain.chain.len();
+        for i in 0..chain_len {
+            let node_id = if chain.reversed {
+                chain.chain[chain_len - 1 - i]
+            } else {
+                chain.chain[i]
+            };
             let node = graph.nodes.get(node_id)
                 .ok_or(LayoutError::DanglingEdge { from: chain.source, to: chain.target })?;
             let cx = node.x;
@@ -795,7 +807,7 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
                     let x_att = if dx_total >= 0.0 { cx + node.width / 2.0 } else { cx - node.width / 2.0 };
                     waypoints.push((x_att, cy));
                 }
-            } else if i == chain.chain.len() - 1 {
+            } else if i == chain_len - 1 {
                 // Target attachment
                 if is_primarily_vertical {
                     let y_att = if dy_total >= 0.0 { cy - node.height / 2.0 } else { cy + node.height / 2.0 };
@@ -1126,6 +1138,92 @@ mod tests {
         assert_eq!(waypoints[0], (0.0, -104.0));
         // Target: top edge, half its height above center.
         assert_eq!(waypoints[1], (0.0, -48.0));
+    }
+
+    #[test]
+    fn route_edges_reversed_chain_attaches_in_original_direction() {
+        // Original edge 1 -> 0 (bottom -> top) was flipped by cycle
+        // breaking, so `insert_dummy_nodes` stores the chain in layout
+        // order [0, 1] while source/target stay original (1, 0).
+        let mut top = node(0);
+        top.x = 0.0;
+        top.y = -100.0;
+        top.height = 40.0;
+
+        let mut bottom = node(1);
+        bottom.x = 0.0;
+        bottom.y = 100.0;
+        bottom.height = 40.0;
+
+        let graph = LayoutGraph {
+            nodes: vec![top, bottom],
+            edges: vec![],
+        };
+        let chains = vec![EdgeChain {
+            source: 1,
+            target: 0,
+            reversed: true,
+            is_self_loop: false,
+            label_size: None,
+            chain: vec![0, 1],
+        }];
+
+        let routes = route_edges(&graph, &chains, RoutingStyle::Straight).unwrap();
+        assert_eq!(routes.len(), 1);
+        let route = &routes[0];
+        assert_eq!((route.source, route.target), (1, 0));
+        assert!(route.reversed);
+        assert_eq!(route.waypoints.len(), 2);
+        // Leaves node 1 through its top edge ...
+        assert_eq!(route.waypoints[0], (0.0, 80.0));
+        // ... and enters node 0 through its bottom edge.
+        assert_eq!(route.waypoints[1], (0.0, -80.0));
+
+        let arrowhead = route.arrowhead.as_ref().expect("straight route has an arrowhead");
+        assert_eq!((arrowhead.tip_x, arrowhead.tip_y), (0.0, -80.0));
+        assert!(arrowhead.angle < 0.0, "1 -> 0 flows upward, arrow must point up");
+    }
+
+    #[test]
+    fn route_edges_reversed_chain_keeps_dummies_in_order() {
+        let mut top = node(0);
+        top.y = -200.0;
+        top.height = 40.0;
+
+        let mut dummy = node(1);
+        dummy.node_type = NodeType::Dummy;
+        dummy.y = 0.0;
+        dummy.width = 0.0;
+        dummy.height = 0.0;
+
+        let mut bottom = node(2);
+        bottom.y = 200.0;
+        bottom.height = 40.0;
+
+        let graph = LayoutGraph {
+            nodes: vec![top, dummy, bottom],
+            edges: vec![],
+        };
+        let chains = vec![EdgeChain {
+            source: 2,
+            target: 0,
+            reversed: true,
+            is_self_loop: false,
+            label_size: None,
+            chain: vec![0, 1, 2],
+        }];
+
+        let routes = route_edges(&graph, &chains, RoutingStyle::Bezier).unwrap();
+        let route = &routes[0];
+        // Original direction is bottom -> top, so the dummy is visited
+        // after the source and before the target.
+        assert_eq!(route.waypoints.first().unwrap().1, 180.0);
+        assert_eq!(route.waypoints.last().unwrap().1, -180.0);
+        assert!(
+            route.waypoints.contains(&(0.0, 0.0)),
+            "reversed chain must still pass through its dummy node"
+        );
+        assert!(route.arrowhead.as_ref().unwrap().angle < 0.0);
     }
 
     #[test]
