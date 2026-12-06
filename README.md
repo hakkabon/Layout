@@ -247,8 +247,8 @@ The `ffi` feature exports two batched entry points:
 `FfiPosition` reports the assigned, uncompressed rank. `FfiEdgeRoute` echoes a
 stable caller-provided edge ID and includes explicit line/cubic segments,
 reversal state, arrowhead geometry, self-loop geometry, and an obstacle-free
-label position. Result bounds include normal-node extents and every route
-waypoint.
+label position. Result bounds include normal-node extents, every route
+waypoint, and every reserved edge-label rectangle.
 
 ## License
 

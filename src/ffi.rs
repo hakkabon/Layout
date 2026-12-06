@@ -271,7 +271,8 @@ pub struct FfiLayoutResult {
     /// addition to their routed entries in `routes`.
     pub self_loops: Vec<FfiEdge>,
     /// The graph's overall bounding box, accounting for each node's real
-    /// width/height and every route waypoint.
+    /// width/height, every route waypoint, and every edge label's reserved
+    /// rectangle.
     pub bounds: FfiRect,
 }
 
@@ -577,12 +578,24 @@ fn run_pipeline(
         if n.y + half_h > max_y { max_y = n.y + half_h; }
     }
 
-    for route in &routes {
+    // `routes` is produced from `chains` in order, so the label dimensions
+    // travel alongside each route here. Include the whole reserved label
+    // rectangle, not just its center: an off-edge label is often wider than
+    // every node and would otherwise be clipped by placement.
+    for (route, chain) in routes.iter().zip(&chains) {
         for &(x, y) in &route.waypoints {
             min_x = min_x.min(x);
             max_x = max_x.max(x);
             min_y = min_y.min(y);
             max_y = max_y.max(y);
+        }
+        if let (Some((label_x, label_y)), Some((label_w, label_h))) =
+            (route.label_pos, chain.label_size)
+        {
+            min_x = min_x.min(label_x - label_w / 2.0);
+            max_x = max_x.max(label_x + label_w / 2.0);
+            min_y = min_y.min(label_y - label_h / 2.0);
+            max_y = max_y.max(label_y + label_h / 2.0);
         }
     }
 
@@ -906,6 +919,48 @@ mod tests {
             assert!(point.x >= result.bounds.min_x && point.x <= result.bounds.max_x);
             assert!(point.y >= result.bounds.min_y && point.y <= result.bounds.max_y);
         }
+    }
+
+    #[test]
+    fn ffi_bounds_include_edge_label_rectangles() {
+        let mut labeled = edge(77, 1, 2);
+        labeled.label_width = Some(240.0);
+        labeled.label_height = Some(40.0);
+        let result = layout(
+            vec![node(1), node(2)],
+            vec![labeled],
+            FfiConfig {
+                routing: FfiRoutingStyle::Straight,
+                ..config()
+            },
+        )
+        .unwrap();
+
+        let route = result.routes.iter().find(|route| route.id == 77).unwrap();
+        let label = route.label_position.expect("labeled edge has a position");
+        let (half_w, half_h) = (120.0, 20.0);
+
+        assert!(result.bounds.min_x <= label.x - half_w + 1e-3);
+        assert!(result.bounds.max_x >= label.x + half_w - 1e-3);
+        assert!(result.bounds.min_y <= label.y - half_h + 1e-3);
+        assert!(result.bounds.max_y >= label.y + half_h - 1e-3);
+
+        // The label is wider than both nodes and sits beside the route, so
+        // including it must visibly widen the reported box.
+        let node_left = result
+            .positions
+            .iter()
+            .map(|position| position.x - 20.0)
+            .fold(f32::INFINITY, f32::min);
+        let node_right = result
+            .positions
+            .iter()
+            .map(|position| position.x + 20.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            result.bounds.min_x < node_left - 1.0 || result.bounds.max_x > node_right + 1.0,
+            "label rectangle should extend bounds beyond the node extents"
+        );
     }
 
     #[test]
