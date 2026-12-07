@@ -92,6 +92,12 @@ Waypoints always run from `EdgeRoute::source` to `EdgeRoute::target`, including
 for edges reversed by cycle breaking, and the arrowhead sits at `target`. The
 route's `reversed` flag is informational only.
 
+Label placement evaluates up to 21 candidates per labeled edge. For graphs
+with up to 1,024 normal nodes it scores every node exactly; larger graphs build
+one bounding-volume hierarchy per layout and score only nearby obstacles.
+Overlap detection against the chosen rectangle remains exact, so the BVH only
+drops the long-range tie-breaking term, not collision checks.
+
 ## Usage Example
 
 ```rust
