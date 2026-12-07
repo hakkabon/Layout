@@ -13,6 +13,13 @@ use crate::types::{LayoutGraph, RankSystem, NodeId, RankId, LayoutError};
 /// inputs for a predictable upper bound on work done.
 const MAX_TRANSPOSE_PASSES: usize = 100;
 
+/// Upper bound on the total number of node visits spent in transpose cleanup
+/// per sweep. Cycle-broken graphs with long edges can expand into millions of
+/// dummy nodes (1864.dot does), where 100 full-graph passes per sweep would
+/// dominate the entire layout. Small and medium graphs are unaffected; huge
+/// graphs get fewer cleanup passes instead.
+const MAX_TRANSPOSE_NODE_VISITS: usize = 32_000_000;
+
 /// Orders nodes within each layer to minimize edge crossings.
 ///
 /// Uses the barycenter heuristic with alternating downward and upward sweeps,
@@ -146,15 +153,20 @@ fn reorder_layer_by_barycenter(
 
 /// Repeatedly swaps adjacent node pairs within a layer whenever doing so
 /// strictly reduces crossings toward both neighboring layers.
+fn max_transpose_passes(node_count: usize) -> usize {
+    (MAX_TRANSPOSE_NODE_VISITS / node_count.max(1)).clamp(1, MAX_TRANSPOSE_PASSES)
+}
+
 fn transpose_pass(
     graph: &mut LayoutGraph,
     ranks: &mut RankSystem,
     up_neighbors: &[Vec<NodeId>],
     down_neighbors: &[Vec<NodeId>],
 ) {
+    let max_passes = max_transpose_passes(graph.nodes.len());
     let mut improved = true;
     let mut pass = 0;
-    while improved && pass < MAX_TRANSPOSE_PASSES {
+    while improved && pass < max_passes {
         improved = false;
         pass += 1;
         for layer_idx in 0..ranks.layers.len() {
@@ -370,5 +382,25 @@ mod tests {
 
         order_bipartite_layers(&mut graph, &mut ranks, 8).unwrap();
         assert_eq!(ranks.layers, first);
+    }
+
+    #[test]
+    fn transpose_pass_budget_scales_down_for_huge_graphs() {
+        assert_eq!(max_transpose_passes(0), MAX_TRANSPOSE_PASSES);
+        assert_eq!(max_transpose_passes(1_000), MAX_TRANSPOSE_PASSES);
+        assert_eq!(
+            max_transpose_passes(MAX_TRANSPOSE_NODE_VISITS),
+            1,
+            "a single pass already consumes the whole work budget"
+        );
+        assert_eq!(
+            max_transpose_passes(MAX_TRANSPOSE_NODE_VISITS * 10),
+            1,
+            "huge graphs still need one pass"
+        );
+        assert_eq!(
+            max_transpose_passes(MAX_TRANSPOSE_NODE_VISITS / 4),
+            4
+        );
     }
 }

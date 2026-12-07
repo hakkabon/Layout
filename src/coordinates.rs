@@ -5,7 +5,7 @@
 //! - Weighted median relaxation (simpler, faster)
 //! - Brandes-Köpf alignment (produces more balanced layouts)
 
-use crate::types::{LayoutGraph, RankSystem, NodeId, NodeType, EdgeChain, EdgeRoute, RoutingStyle, LayoutError, LayoutDirection, Arrowhead};
+use crate::types::{LayoutGraph, LayoutNode, RankSystem, NodeId, NodeType, EdgeChain, EdgeRoute, RoutingStyle, LayoutError, LayoutDirection, Arrowhead};
 
 /// Configuration for coordinate assignment algorithms.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -404,14 +404,19 @@ fn compute_alignment(
         (0..ranks.layers.len()).rev().collect()
     };
 
+    // Reuse these scratch arrays across layers. Every node belongs to
+    // exactly one layer, so values written for a layer are never read by
+    // another one. Allocating and zeroing them per layer made this
+    // O(layers × nodes) for no benefit — the dominant cost on graphs with
+    // many ranks (e.g. the 1864.dot disassembly CFG).
+    let mut preferred_x: Vec<f32> = vec![0.0; graph.nodes.len()];
+    let mut has_preferred: Vec<bool> = vec![false; graph.nodes.len()];
+
     for &layer_idx in &layer_indices {
         let layer = &ranks.layers[layer_idx];
         if layer.is_empty() {
             continue;
         }
-
-        let mut preferred_x: Vec<f32> = vec![0.0; graph.nodes.len()];
-        let mut has_preferred: Vec<bool> = vec![false; graph.nodes.len()];
 
         for &node_id in layer {
             if node_id >= graph.nodes.len() {
@@ -552,6 +557,336 @@ pub fn compute_arrowhead(waypoints: &[(f32, f32)], style: RoutingStyle) -> Optio
     })
 }
 
+/// Above this many normal nodes, label placement stops scanning every node
+/// for every candidate and uses a bounding-volume hierarchy instead.
+const LABEL_EXACT_NODE_LIMIT: usize = 1024;
+/// Maximum number of node boxes stored in one BVH leaf.
+const LABEL_BVH_LEAF_SIZE: usize = 16;
+/// Minimum local search radius around a label candidate. This is only used
+/// for ranking nearby candidates; overlap detection remains exact.
+const LABEL_SEARCH_RADIUS_MIN: f32 = 128.0;
+
+#[derive(Clone, Copy, Debug)]
+struct LabelBounds {
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl LabelBounds {
+    fn from_node(node: &LayoutNode) -> Self {
+        let half_w = node.width / 2.0;
+        let half_h = node.height / 2.0;
+        Self {
+            min_x: node.x - half_w,
+            max_x: node.x + half_w,
+            min_y: node.y - half_h,
+            max_y: node.y + half_h,
+        }
+    }
+
+    fn intersects(&self, other: Self) -> bool {
+        self.min_x <= other.max_x
+            && self.max_x >= other.min_x
+            && self.min_y <= other.max_y
+            && self.max_y >= other.min_y
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            max_x: self.max_x.max(other.max_x),
+            min_y: self.min_y.min(other.min_y),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+}
+
+struct LabelBvhNode {
+    bounds: LabelBounds,
+    kind: LabelBvhKind,
+}
+
+enum LabelBvhKind {
+    Leaf(Vec<usize>),
+    Branch(Box<LabelBvhNode>, Box<LabelBvhNode>),
+}
+
+impl LabelBvhNode {
+    fn build(bounds: &[LabelBounds], mut indices: Vec<usize>) -> Box<Self> {
+        let enclosing = indices
+            .iter()
+            .fold(None, |acc: Option<LabelBounds>, &index| {
+                let bounds = bounds[index];
+                Some(match acc {
+                    Some(acc) => acc.union(bounds),
+                    None => bounds,
+                })
+            })
+            .expect("BVH build requires at least one node");
+
+        if indices.len() <= LABEL_BVH_LEAF_SIZE {
+            return Box::new(Self {
+                bounds: enclosing,
+                kind: LabelBvhKind::Leaf(indices),
+            });
+        }
+
+        let width = enclosing.max_x - enclosing.min_x;
+        let height = enclosing.max_y - enclosing.min_y;
+        if width >= height {
+            indices.sort_unstable_by(|&a, &b| {
+                let a_center = (bounds[a].min_x + bounds[a].max_x) * 0.5;
+                let b_center = (bounds[b].min_x + bounds[b].max_x) * 0.5;
+                a_center
+                    .partial_cmp(&b_center)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+        } else {
+            indices.sort_unstable_by(|&a, &b| {
+                let a_center = (bounds[a].min_y + bounds[a].max_y) * 0.5;
+                let b_center = (bounds[b].min_y + bounds[b].max_y) * 0.5;
+                a_center
+                    .partial_cmp(&b_center)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+
+        let right_indices = indices.split_off(indices.len() / 2);
+        let left = Self::build(bounds, indices);
+        let right = Self::build(bounds, right_indices);
+        Box::new(Self {
+            bounds: left.bounds.union(right.bounds),
+            kind: LabelBvhKind::Branch(left, right),
+        })
+    }
+
+    fn for_each_intersecting<F: FnMut(usize)>(
+        &self,
+        rect: LabelBounds,
+        bounds: &[LabelBounds],
+        visit: &mut F,
+    ) {
+        if !self.bounds.intersects(rect) {
+            return;
+        }
+        match &self.kind {
+            LabelBvhKind::Leaf(indices) => {
+                for &index in indices {
+                    if bounds[index].intersects(rect) {
+                        visit(index);
+                    }
+                }
+            }
+            LabelBvhKind::Branch(left, right) => {
+                left.for_each_intersecting(rect, bounds, visit);
+                right.for_each_intersecting(rect, bounds, visit);
+            }
+        }
+    }
+}
+
+/// Precomputed normal-node obstacles shared by every label on one graph.
+///
+/// Label placement evaluates 21 candidates per edge. Scanning every node for
+/// every candidate is O(edges × candidates × nodes) and dominates large
+/// labeled graphs (e.g. 2371.dot). Small graphs keep the exact all-node scan;
+/// large ones use a BVH to visit only nodes near each candidate.
+struct LabelPlacement {
+    bounds: Vec<LabelBounds>,
+    index: Option<Box<LabelBvhNode>>,
+}
+
+impl LabelPlacement {
+    fn new(graph: &LayoutGraph) -> Self {
+        let bounds: Vec<LabelBounds> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Normal)
+            .map(LabelBounds::from_node)
+            .collect();
+
+        let index = if bounds.len() > LABEL_EXACT_NODE_LIMIT {
+            Some(LabelBvhNode::build(
+                &bounds,
+                (0..bounds.len()).collect(),
+            ))
+        } else {
+            None
+        };
+
+        Self { bounds, index }
+    }
+
+    fn position(
+        &self,
+        waypoints: &[(f32, f32)],
+        label_size: Option<(f32, f32)>,
+        style: RoutingStyle,
+    ) -> Option<(f32, f32)> {
+        let (lw, lh) = label_size?;
+        if waypoints.len() < 2 {
+            return None;
+        }
+
+        struct CurveSample {
+            pos: (f32, f32),
+            tangent: (f32, f32),
+        }
+        let mut samples: Vec<CurveSample> = Vec::new();
+
+        // Evaluate multiple points along the curve (20% to 80% of arc length)
+        if style == RoutingStyle::Bezier && waypoints.len() == 4 {
+            let p0 = waypoints[0];
+            let c1 = waypoints[1];
+            let c2 = waypoints[2];
+            let p1 = waypoints[3];
+
+            for &t in &[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
+                let mt = 1.0 - t;
+                let mt2 = mt * mt; let mt3 = mt2 * mt;
+                let t2 = t * t; let t3 = t2 * t;
+
+                let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
+                let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
+
+                let tx = 3.0 * mt2 * (c1.0 - p0.0) + 6.0 * mt * t * (c2.0 - c1.0) + 3.0 * t2 * (p1.0 - c2.0);
+                let ty = 3.0 * mt2 * (c1.1 - p0.1) + 6.0 * mt * t * (c2.1 - c1.1) + 3.0 * t2 * (p1.1 - c2.1);
+                let len = tx.hypot(ty).max(1e-4);
+
+                samples.push(CurveSample { pos: (x, y), tangent: (tx / len, ty / len) });
+            }
+        } else {
+            // Polyline or multi-segment Bezier: Sample into a dense polyline first
+            let mut dense_points = Vec::new();
+            if style == RoutingStyle::Bezier && waypoints.len() >= 4 && (waypoints.len() - 1) % 3 == 0 {
+                let num_segments = (waypoints.len() - 1) / 3;
+                for s in 0..num_segments {
+                    let p0 = waypoints[3 * s];
+                    let c1 = waypoints[3 * s + 1];
+                    let c2 = waypoints[3 * s + 2];
+                    let p1 = waypoints[3 * s + 3];
+                    for i in 0..=20 {
+                        let t = i as f32 / 20.0;
+                        let t2 = t * t; let t3 = t2 * t;
+                        let mt = 1.0 - t; let mt2 = mt * mt; let mt3 = mt2 * mt;
+                        let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
+                        let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
+                        if dense_points.is_empty() || i > 0 {
+                            dense_points.push((x, y));
+                        }
+                    }
+                }
+            } else {
+                dense_points.extend_from_slice(waypoints);
+            }
+
+            let mut total_len = 0.0;
+            for i in 0..dense_points.len() - 1 {
+                let d = (dense_points[i + 1].0 - dense_points[i].0).hypot(dense_points[i + 1].1 - dense_points[i].1);
+                total_len += d;
+            }
+
+            for &frac in &[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
+                let target_len = total_len * frac;
+                let mut accum = 0.0;
+                let mut found_pos = dense_points[0];
+                let mut found_tan = (0.0, 1.0);
+
+                for i in 0..dense_points.len() - 1 {
+                    let p1 = dense_points[i];
+                    let p2 = dense_points[i + 1];
+                    let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+                    if accum + seg_len >= target_len || i == dense_points.len() - 2 {
+                        let remain = (target_len - accum).max(0.0);
+                        let t = if seg_len > 1e-4 { remain / seg_len } else { 0.5 };
+                        found_pos = (p1.0 + (p2.0 - p1.0) * t, p1.1 + (p2.1 - p1.1) * t);
+                        let len = seg_len.max(1e-4);
+                        found_tan = ((p2.0 - p1.0) / len, (p2.1 - p1.1) / len);
+                        break;
+                    }
+                    accum += seg_len;
+                }
+                samples.push(CurveSample { pos: found_pos, tangent: found_tan });
+            }
+        }
+
+        let offset_dist = 10.0 + lh.max(lw) * 0.4;
+        let mut candidates: Vec<(f32, f32)> = Vec::new();
+
+        // Generate 3 normal offset candidates for each of the 7 sample points (21 candidates total)
+        for sample in &samples {
+            let nx = -sample.tangent.1;
+            let ny = sample.tangent.0;
+            candidates.push((sample.pos.0 + nx * offset_dist, sample.pos.1 + ny * offset_dist));
+            candidates.push((sample.pos.0 - nx * offset_dist, sample.pos.1 - ny * offset_dist));
+            candidates.push(sample.pos);
+        }
+
+        let mut best_candidate = candidates[0];
+        let mut min_overlap_score = f32::INFINITY;
+
+        for &(cx, cy) in &candidates {
+            let overlap_score = self.score_candidate(cx, cy, lw, lh);
+            if overlap_score < min_overlap_score {
+                min_overlap_score = overlap_score;
+                best_candidate = (cx, cy);
+            }
+        }
+
+        Some(best_candidate)
+    }
+
+    fn score_candidate(&self, cx: f32, cy: f32, lw: f32, lh: f32) -> f32 {
+        let label = LabelBounds {
+            min_x: cx - lw / 2.0,
+            max_x: cx + lw / 2.0,
+            min_y: cy - lh / 2.0,
+            max_y: cy + lh / 2.0,
+        };
+
+        let mut overlap_score = 0.0;
+        if let Some(index) = &self.index {
+            // The label rectangle is contained in this square, so every node
+            // that could overlap the label is still considered. Nodes farther
+            // away only contribute a tiny 1/distance term and are skipped.
+            let radius = (lw.max(lh) * 4.0).max(LABEL_SEARCH_RADIUS_MIN);
+            let search = LabelBounds {
+                min_x: cx - radius,
+                max_x: cx + radius,
+                min_y: cy - radius,
+                max_y: cy + radius,
+            };
+            index.for_each_intersecting(search, &self.bounds, &mut |node_index| {
+                overlap_score += label_overlap_score(&self.bounds[node_index], label, cx, cy);
+            });
+        } else {
+            for node in &self.bounds {
+                overlap_score += label_overlap_score(node, label, cx, cy);
+            }
+        }
+        overlap_score
+    }
+}
+
+fn label_overlap_score(node: &LabelBounds, label: LabelBounds, cx: f32, cy: f32) -> f32 {
+    let overlap_x = (label.max_x.min(node.max_x) - label.min_x.max(node.min_x)).max(0.0);
+    let overlap_y = (label.max_y.min(node.max_y) - label.min_y.max(node.min_y)).max(0.0);
+    let overlap_area = overlap_x * overlap_y;
+
+    if overlap_area > 0.0 {
+        overlap_area + 1000.0
+    } else {
+        let dx = (node.min_x - cx).max(cx - node.max_x).max(0.0);
+        let dy = (node.min_y - cy).max(cy - node.max_y).max(0.0);
+        let dist_to_bbox = (dx * dx + dy * dy).sqrt();
+        1.0 / dist_to_bbox.max(1.0)
+    }
+}
+
 /// Computes an obstacle-free label position (center x, y) near the midpoint of the edge route.
 pub fn compute_label_position(
     waypoints: &[(f32, f32)],
@@ -559,146 +894,10 @@ pub fn compute_label_position(
     graph: &LayoutGraph,
     style: RoutingStyle,
 ) -> Option<(f32, f32)> {
-    let (lw, lh) = label_size?;
-    if waypoints.len() < 2 {
+    if label_size.is_none() {
         return None;
     }
-
-    struct CurveSample {
-        pos: (f32, f32),
-        tangent: (f32, f32),
-    }
-    let mut samples: Vec<CurveSample> = Vec::new();
-
-    // Evaluate multiple points along the curve (20% to 80% of arc length)
-    if style == RoutingStyle::Bezier && waypoints.len() == 4 {
-        let p0 = waypoints[0];
-        let c1 = waypoints[1];
-        let c2 = waypoints[2];
-        let p1 = waypoints[3];
-
-        for &t in &[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
-            let mt = 1.0 - t;
-            let mt2 = mt * mt; let mt3 = mt2 * mt;
-            let t2 = t * t; let t3 = t2 * t;
-
-            let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
-            let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
-
-            let tx = 3.0 * mt2 * (c1.0 - p0.0) + 6.0 * mt * t * (c2.0 - c1.0) + 3.0 * t2 * (p1.0 - c2.0);
-            let ty = 3.0 * mt2 * (c1.1 - p0.1) + 6.0 * mt * t * (c2.1 - c1.1) + 3.0 * t2 * (p1.1 - c2.1);
-            let len = tx.hypot(ty).max(1e-4);
-
-            samples.push(CurveSample { pos: (x, y), tangent: (tx / len, ty / len) });
-        }
-    } else {
-        // Polyline or multi-segment Bezier: Sample into a dense polyline first
-        let mut dense_points = Vec::new();
-        if style == RoutingStyle::Bezier && waypoints.len() >= 4 && (waypoints.len() - 1) % 3 == 0 {
-            let num_segments = (waypoints.len() - 1) / 3;
-            for s in 0..num_segments {
-                let p0 = waypoints[3 * s];
-                let c1 = waypoints[3 * s + 1];
-                let c2 = waypoints[3 * s + 2];
-                let p1 = waypoints[3 * s + 3];
-                for i in 0..=20 {
-                    let t = i as f32 / 20.0;
-                    let t2 = t * t; let t3 = t2 * t;
-                    let mt = 1.0 - t; let mt2 = mt * mt; let mt3 = mt2 * mt;
-                    let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
-                    let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
-                    if dense_points.is_empty() || i > 0 {
-                        dense_points.push((x, y));
-                    }
-                }
-            }
-        } else {
-            dense_points.extend_from_slice(waypoints);
-        }
-
-        let mut total_len = 0.0;
-        for i in 0..dense_points.len() - 1 {
-            let d = (dense_points[i + 1].0 - dense_points[i].0).hypot(dense_points[i + 1].1 - dense_points[i].1);
-            total_len += d;
-        }
-
-        for &frac in &[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
-            let target_len = total_len * frac;
-            let mut accum = 0.0;
-            let mut found_pos = dense_points[0];
-            let mut found_tan = (0.0, 1.0);
-
-            for i in 0..dense_points.len() - 1 {
-                let p1 = dense_points[i];
-                let p2 = dense_points[i + 1];
-                let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
-                if accum + seg_len >= target_len || i == dense_points.len() - 2 {
-                    let remain = (target_len - accum).max(0.0);
-                    let t = if seg_len > 1e-4 { remain / seg_len } else { 0.5 };
-                    found_pos = (p1.0 + (p2.0 - p1.0) * t, p1.1 + (p2.1 - p1.1) * t);
-                    let len = seg_len.max(1e-4);
-                    found_tan = ((p2.0 - p1.0) / len, (p2.1 - p1.1) / len);
-                    break;
-                }
-                accum += seg_len;
-            }
-            samples.push(CurveSample { pos: found_pos, tangent: found_tan });
-        }
-    }
-
-    let offset_dist = 10.0 + lh.max(lw) * 0.4;
-    let mut candidates: Vec<(f32, f32)> = Vec::new();
-
-    // Generate 3 normal offset candidates for each of the 7 sample points (21 candidates total)
-    for sample in &samples {
-        let nx = -sample.tangent.1;
-        let ny = sample.tangent.0;
-        candidates.push((sample.pos.0 + nx * offset_dist, sample.pos.1 + ny * offset_dist));
-        candidates.push((sample.pos.0 - nx * offset_dist, sample.pos.1 - ny * offset_dist));
-        candidates.push(sample.pos);
-    }
-
-    let mut best_candidate = candidates[0];
-    let mut min_overlap_score = f32::INFINITY;
-
-    for &(cx, cy) in &candidates {
-        let label_min_x = cx - lw / 2.0;
-        let label_max_x = cx + lw / 2.0;
-        let label_min_y = cy - lh / 2.0;
-        let label_max_y = cy + lh / 2.0;
-
-        let mut overlap_score = 0.0;
-        for node in &graph.nodes {
-            if node.node_type != NodeType::Normal {
-                continue;
-            }
-            let node_min_x = node.x - node.width / 2.0;
-            let node_max_x = node.x + node.width / 2.0;
-            let node_min_y = node.y - node.height / 2.0;
-            let node_max_y = node.y + node.height / 2.0;
-
-            let overlap_x = (label_max_x.min(node_max_x) - label_min_x.max(node_min_x)).max(0.0);
-            let overlap_y = (label_max_y.min(node_max_y) - label_min_y.max(node_min_y)).max(0.0);
-            let overlap_area = overlap_x * overlap_y;
-
-            if overlap_area > 0.0 {
-                overlap_score += overlap_area + 1000.0;
-            } else {
-                // Fix: Calculate distance to the bounding box, not the center
-                let dx = (node_min_x - cx).max(cx - node_max_x).max(0.0);
-                let dy = (node_min_y - cy).max(cy - node_max_y).max(0.0);
-                let dist_to_bbox = dx.hypot(dy);
-                overlap_score += 1.0 / dist_to_bbox.max(1.0);
-            }
-        }
-
-        if overlap_score < min_overlap_score {
-            min_overlap_score = overlap_score;
-            best_candidate = (cx, cy);
-        }
-    }
-
-    Some(best_candidate)
+    LabelPlacement::new(graph).position(waypoints, label_size, style)
 }
 
 /// Routes edges through the graph based on node positions and edge chains.
@@ -715,6 +914,13 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         let p = (chain.source.min(chain.target), chain.source.max(chain.target));
         *pair_counts.entry(p).or_insert(0) += 1;
     }
+
+    // Build the obstacle index once per graph, and only when at least one
+    // edge actually carries a label.
+    let label_placement = chains
+        .iter()
+        .any(|chain| chain.label_size.is_some())
+        .then(|| LabelPlacement::new(graph));
 
     for chain in chains {
         let p = (chain.source.min(chain.target), chain.source.max(chain.target));
@@ -754,7 +960,9 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
             };
 
             let arrowhead = compute_arrowhead(&loop_waypoints, style);
-            let label_pos = compute_label_position(&loop_waypoints, chain.label_size, graph, style);
+            let label_pos = label_placement
+                .as_ref()
+                .and_then(|placement| placement.position(&loop_waypoints, chain.label_size, style));
 
             routes.push(EdgeRoute {
                 source: chain.source,
@@ -916,7 +1124,9 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         };
 
         let arrowhead = compute_arrowhead(&route_waypoints, style);
-        let label_pos = compute_label_position(&route_waypoints, chain.label_size, graph, style);
+        let label_pos = label_placement
+            .as_ref()
+            .and_then(|placement| placement.position(&route_waypoints, chain.label_size, style));
 
         routes.push(EdgeRoute {
             source: chain.source,
@@ -1453,5 +1663,99 @@ mod tests {
             gap >= min_required - 0.01,
             "siblings must be at least half-width + h_gap apart, got gap={gap}, required={min_required}"
         );
+    }
+
+    fn test_graph_with_normal_nodes(count: usize) -> LayoutGraph {
+        let mut graph = LayoutGraph {
+            nodes: Vec::with_capacity(count),
+            edges: Vec::new(),
+        };
+        for id in 0..count {
+            let mut item = node(id);
+            item.width = 20.0 + (id % 7) as f32 * 4.0;
+            item.height = 14.0 + (id % 5) as f32 * 3.0;
+            graph.nodes.push(item);
+        }
+        graph
+    }
+
+    #[test]
+    fn label_bvh_query_matches_brute_force() {
+        fn next_random(seed: &mut u64) -> f32 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((*seed >> 33) as f32) / (u32::MAX as f32) * 20_000.0 - 10_000.0
+        }
+
+        let mut graph = test_graph_with_normal_nodes(1_500);
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for item in &mut graph.nodes {
+            item.x = next_random(&mut seed);
+            item.y = next_random(&mut seed);
+        }
+
+        let placement = LabelPlacement::new(&graph);
+        let index = placement.index.as_ref().expect("large graph uses a BVH");
+        let bounds = &placement.bounds;
+
+        for _ in 0..40 {
+            let cx = next_random(&mut seed);
+            let cy = next_random(&mut seed);
+            let half = 25.0 + ((seed >> 40) % 500) as f32;
+            let rect = LabelBounds {
+                min_x: cx - half,
+                max_x: cx + half,
+                min_y: cy - half * 0.5,
+                max_y: cy + half * 0.5,
+            };
+
+            let mut actual = Vec::new();
+            index.for_each_intersecting(rect, bounds, &mut |node_index| {
+                actual.push(node_index);
+            });
+            actual.sort_unstable();
+
+            let expected: Vec<usize> = bounds
+                .iter()
+                .enumerate()
+                .filter(|(_, node)| node.intersects(rect))
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn large_graph_label_stays_outside_node_boxes() {
+        // Dense field of nodes above the route, far above the exact-node
+        // threshold so the BVH path is exercised.
+        let mut graph = test_graph_with_normal_nodes(2_000);
+        for (index, item) in graph.nodes.iter_mut().enumerate() {
+            item.x = (index % 50) as f32 * 40.0 - 980.0;
+            item.y = (index / 50) as f32 * 40.0 + 120.0;
+        }
+
+        let placement = LabelPlacement::new(&graph);
+        assert!(placement.index.is_some());
+
+        let waypoints = [(-800.0, 0.0), (800.0, 0.0)];
+        let label_size = Some((80.0, 20.0));
+        let (cx, cy) = placement
+            .position(&waypoints, label_size, RoutingStyle::Straight)
+            .expect("labeled route gets a position");
+
+        let label = LabelBounds {
+            min_x: cx - 40.0,
+            max_x: cx + 40.0,
+            min_y: cy - 10.0,
+            max_y: cy + 10.0,
+        };
+        for (index, node) in placement.bounds.iter().enumerate() {
+            assert!(
+                !node.intersects(label),
+                "label overlaps node {index}: label={label:?}, node={node:?}"
+            );
+        }
     }
 }

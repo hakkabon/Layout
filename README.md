@@ -52,10 +52,10 @@ Splits long edges (spanning multiple ranks) into chains of single-rank segments 
 
 **Function:** `order_layers(graph, ranks, sweeps) -> Result<(), LayoutError>`
 
-Orders nodes within each layer to minimize edge crossings using the barycentric heuristic with median-based refinement, followed by a bounded transpose cleanup pass (capped at 100 sweeps, so a pathological graph can't force unbounded work).
+Orders nodes within each layer to minimize edge crossings using the barycentric heuristic with median-based refinement, followed by a bounded transpose cleanup pass. Transpose is capped at 100 passes for ordinary graphs, with a total per-sweep budget of `MAX_TRANSPOSE_NODE_VISITS` node visits; very large graphs therefore get fewer cleanup passes instead of spending unbounded time there.
 
 - **Algorithm:** Barycentric ordering with median relaxation
-- **Complexity:** O(N + E) per barycenter sweep; the transpose pass adds up to `MAX_TRANSPOSE_PASSES` additional O(N) sweeps
+- **Complexity:** O(N + E) per barycenter sweep; the transpose pass adds at most `MAX_TRANSPOSE_PASSES` additional O(N) sweeps, bounded by the node-visit budget
 - **Output:** Graph with updated `order` field on nodes
 
 ### Coordinate Assignment
