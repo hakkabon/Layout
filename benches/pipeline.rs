@@ -20,19 +20,25 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use layout::{
-    assign_coordinates, assign_ranks, break_cycles, insert_dummy_nodes, order_layers,
-    route_edges, CoordAlgorithm, CoordConfig, EdgeChain, LayoutEdge, LayoutGraph, LayoutNode,
-    NodeType, RoutingStyle,
+    assign_coordinates, assign_ranks, break_cycles, insert_dummy_nodes, order_layers, route_edges,
+    CoordAlgorithm, CoordConfig, EdgeChain, LayoutEdge, LayoutGraph, LayoutNode, NodeType,
+    RoutingStyle,
 };
 
 /// Same phase order as `ffi::run_pipeline` / `tests/pipeline_properties.rs`'s
 /// `run_full_pipeline` — see the comment there for why self-loops are
 /// extracted up front and pushed back in as chains after dummy-node
 /// insertion rather than flowing through ranking.
-fn run_full_pipeline(mut graph: LayoutGraph, config: &CoordConfig, sweeps: usize, routing: RoutingStyle) {
+fn run_full_pipeline(
+    mut graph: LayoutGraph,
+    config: &CoordConfig,
+    sweeps: usize,
+    routing: RoutingStyle,
+) {
     let self_loops = graph.extract_self_loops();
     let _ = break_cycles(&mut graph);
-    let mut ranks = assign_ranks(&mut graph).expect("benchmark graphs are always acyclic-after-break-cycles");
+    let mut ranks =
+        assign_ranks(&mut graph).expect("benchmark graphs are always acyclic-after-break-cycles");
     let mut chains = insert_dummy_nodes(&mut graph, &mut ranks).expect("ranks were just assigned");
     for e in self_loops {
         chains.push(EdgeChain {
@@ -69,7 +75,12 @@ fn node(id: usize) -> LayoutNode {
 fn linear_chain(n: usize) -> LayoutGraph {
     let nodes = (0..n).map(node).collect();
     let edges = (0..n.saturating_sub(1))
-        .map(|i| LayoutEdge { from: i, to: i + 1, reversed: false, label_size: None })
+        .map(|i| LayoutEdge {
+            from: i,
+            to: i + 1,
+            reversed: false,
+            label_size: None,
+        })
         .collect();
     LayoutGraph { nodes, edges }
 }
@@ -88,8 +99,18 @@ fn wide_fanout(width: usize) -> LayoutGraph {
     let nodes = (0..n).map(node).collect();
     let mut edges = Vec::with_capacity(width * 2);
     for child in 1..=width {
-        edges.push(LayoutEdge { from: root, to: child, reversed: false, label_size: None });
-        edges.push(LayoutEdge { from: child, to: sink, reversed: false, label_size: None });
+        edges.push(LayoutEdge {
+            from: root,
+            to: child,
+            reversed: false,
+            label_size: None,
+        });
+        edges.push(LayoutEdge {
+            from: child,
+            to: sink,
+            reversed: false,
+            label_size: None,
+        });
     }
     LayoutGraph { nodes, edges }
 }
@@ -118,7 +139,12 @@ fn layered_dag(layers: usize, per_layer: usize, fanout: usize) -> LayoutGraph {
             let from = layer * per_layer + i;
             for _ in 0..fanout {
                 let to = (layer + 1) * per_layer + next(per_layer);
-                edges.push(LayoutEdge { from, to, reversed: false, label_size: None });
+                edges.push(LayoutEdge {
+                    from,
+                    to,
+                    reversed: false,
+                    label_size: None,
+                });
             }
         }
     }
@@ -131,20 +157,27 @@ fn end_to_end(c: &mut Criterion) {
 
     for &size in &sizes {
         for algorithm in [CoordAlgorithm::MedianRelax, CoordAlgorithm::BrandesKopf] {
-            let config = CoordConfig { algorithm, ..Default::default() };
+            let config = CoordConfig {
+                algorithm,
+                ..Default::default()
+            };
 
             group.bench_with_input(
                 BenchmarkId::new(format!("chain/{algorithm:?}"), size),
                 &size,
                 |b, &size| {
-                    b.iter(|| run_full_pipeline(linear_chain(size), &config, 4, RoutingStyle::Bezier));
+                    b.iter(|| {
+                        run_full_pipeline(linear_chain(size), &config, 4, RoutingStyle::Bezier)
+                    });
                 },
             );
             group.bench_with_input(
                 BenchmarkId::new(format!("wide_fanout/{algorithm:?}"), size),
                 &size,
                 |b, &size| {
-                    b.iter(|| run_full_pipeline(wide_fanout(size), &config, 4, RoutingStyle::Bezier));
+                    b.iter(|| {
+                        run_full_pipeline(wide_fanout(size), &config, 4, RoutingStyle::Bezier)
+                    });
                 },
             );
             group.bench_with_input(
@@ -154,7 +187,14 @@ fn end_to_end(c: &mut Criterion) {
                     // ~size nodes total, spread over layers of 8 with 3-way fanout.
                     let per_layer = 8;
                     let layers = (size / per_layer).max(2);
-                    b.iter(|| run_full_pipeline(layered_dag(layers, per_layer, 3), &config, 4, RoutingStyle::Bezier));
+                    b.iter(|| {
+                        run_full_pipeline(
+                            layered_dag(layers, per_layer, 3),
+                            &config,
+                            4,
+                            RoutingStyle::Bezier,
+                        )
+                    });
                 },
             );
         }
@@ -197,7 +237,10 @@ fn phases(c: &mut Criterion) {
     });
 
     for algorithm in [CoordAlgorithm::MedianRelax, CoordAlgorithm::BrandesKopf] {
-        let config = CoordConfig { algorithm, ..Default::default() };
+        let config = CoordConfig {
+            algorithm,
+            ..Default::default()
+        };
         group.bench_function(format!("assign_coordinates/{algorithm:?}"), |b| {
             b.iter(|| {
                 let mut g = graph.clone();

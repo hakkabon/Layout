@@ -4,8 +4,8 @@
 //! combined with longest-path relaxation. This ensures minimum height
 //! (minimum number of layers) for the layout.
 
+use crate::types::{LayoutError, LayoutGraph, NodeId, RankConstraint, RankSystem};
 use std::collections::VecDeque;
-use crate::types::{LayoutGraph, LayoutError, RankConstraint, RankSystem, NodeId};
 
 /// Internal struct for backward compatibility - holds phase methods
 pub struct LayoutPipeline;
@@ -47,8 +47,7 @@ impl LayoutPipeline {
         }
 
         // Kahn's algorithm: start with all source nodes (in_degree == 0)
-        let mut queue: VecDeque<NodeId> =
-            (0..n).filter(|&id| in_degree[id] == 0).collect();
+        let mut queue: VecDeque<NodeId> = (0..n).filter(|&id| in_degree[id] == 0).collect();
         let mut topo_order: Vec<NodeId> = Vec::with_capacity(n);
 
         while let Some(node_id) = queue.pop_front() {
@@ -95,7 +94,12 @@ impl LayoutPipeline {
             }
         }
 
-        let max_rank = graph.nodes.iter().filter_map(|node| node.rank).max().unwrap_or(0);
+        let max_rank = graph
+            .nodes
+            .iter()
+            .filter_map(|node| node.rank)
+            .max()
+            .unwrap_or(0);
 
         // Build the rank system layers
         let mut ranks = RankSystem {
@@ -133,7 +137,7 @@ pub fn assign_ranks_constrained(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{LayoutNode, NodeType, LayoutEdge};
+    use crate::types::{LayoutEdge, LayoutNode, NodeType};
 
     fn node(id: NodeId) -> LayoutNode {
         LayoutNode {
@@ -155,10 +159,30 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(3), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 3, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 3, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         // Re-sort nodes by id so NodeId == index
@@ -178,9 +202,24 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 0, reversed: false, label_size: None }, // closes the cycle
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 0,
+                    reversed: false,
+                    label_size: None,
+                }, // closes the cycle
             ],
         };
         let result = LayoutPipeline::assign_ranks(&mut graph);
@@ -192,9 +231,24 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 3, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let ranks = LayoutPipeline::assign_ranks(&mut graph).unwrap();
@@ -211,8 +265,18 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let constraints = vec![
@@ -236,7 +300,12 @@ mod tests {
     fn feasible_pinned_rank_is_preserved_without_compressing_empty_layers() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let constraints = vec![None, Some(RankConstraint::Pinned(4))];
 
@@ -254,8 +323,18 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let constraints = vec![None, None, Some(RankConstraint::Pinned(1))];

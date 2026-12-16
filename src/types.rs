@@ -61,7 +61,7 @@ pub struct LayoutEdge {
     pub from: NodeId,
     /// Target node id.
     pub to: NodeId,
-    /// True if this edge was reversed by [`break_cycles`] and should be
+    /// True if this edge was reversed by [`crate::cycles::break_cycles`] and should be
     /// drawn with its arrowhead at the visually higher end.
     pub reversed: bool,
     /// Optional label width and height (for obstacle-free label placement).
@@ -188,6 +188,18 @@ pub enum LayoutError {
         /// Minimum rank required by incoming edges.
         required_rank: RankId,
     },
+    /// A node's `rank` field and the supplied [`RankSystem::layers`] disagree
+    /// about which layer that node belongs to (including duplicate entries
+    /// and nodes missing from the layer lists).
+    InvalidRankSystem {
+        /// The inconsistent node.
+        node: NodeId,
+        /// The rank stored on the node, if any.
+        node_rank: Option<RankId>,
+        /// The layer that contains the node, if any. `None` means the node is
+        /// missing from every layer even though it has a rank.
+        layer_rank: Option<RankId>,
+    },
     /// The specialized bipartite reducer requires exactly two ranks.
     InvalidBipartiteRankCount(usize),
 }
@@ -219,6 +231,24 @@ impl std::fmt::Display for LayoutError {
                 f,
                 "node {node} is pinned to rank {pinned_rank}, but graph edges require rank {required_rank} or later"
             ),
+            LayoutError::InvalidRankSystem { node, node_rank, layer_rank } => match (node_rank, layer_rank) {
+                (Some(rank), Some(layer)) => write!(
+                    f,
+                    "node {node} has rank {rank}, but the rank layers place it in layer {layer}"
+                ),
+                (Some(rank), None) => write!(
+                    f,
+                    "node {node} has rank {rank}, but is missing from the rank layers"
+                ),
+                (None, Some(layer)) => write!(
+                    f,
+                    "node {node} appears in rank layer {layer}, but has no rank assigned"
+                ),
+                (None, None) => write!(
+                    f,
+                    "node {node} is missing both a rank and a rank-layer entry"
+                ),
+            },
             LayoutError::InvalidBipartiteRankCount(actual) => write!(
                 f,
                 "bipartite crossing reduction requires exactly 2 ranks, received {actual}"
@@ -346,7 +376,7 @@ pub struct EdgeRoute {
     /// - Straight:    exactly 2 points (source attachment, target attachment).
     /// - Orthogonal:  polyline starting at source attachment and ending at target attachment (>= 2 points).
     /// - Bezier:      cubic bezier quadruples packed as (P0, C1, C2, P1, C1', C2', P2, …)
-    ///                starting at source attachment and ending at target attachment.
+    ///   starting at source attachment and ending at target attachment.
     pub waypoints: Vec<(f32, f32)>,
     /// Computed arrowhead geometry at the target node boundary.
     pub arrowhead: Option<Arrowhead>,
@@ -359,9 +389,12 @@ pub struct EdgeRoute {
 /// This is a type alias for `CoordConfig` for backward compatibility.
 /// New code should use `CoordConfig` directly which supports both
 /// the median relaxation and Brandes-Köpf algorithms.
-#[deprecated(since = "2.0.0", note = "Use CoordConfig instead, which supports Brandes-Köpf algorithm")]
+#[deprecated(
+    since = "2.0.0",
+    note = "Use CoordConfig instead, which supports Brandes-Köpf algorithm"
+)]
 pub type CoordinateConfig = crate::coordinates::CoordConfig;
 /// Re-export CoordConfig from coordinates for direct access.
-pub use crate::coordinates::{CoordConfig, CoordAlgorithm};
+pub use crate::coordinates::{CoordAlgorithm, CoordConfig};
 // Re-export LayoutPipeline for backward compatibility
 pub use crate::ranks::LayoutPipeline;

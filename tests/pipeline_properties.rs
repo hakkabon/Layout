@@ -15,9 +15,9 @@
 //! the core crate does; see the comment on `bindgen-cli` in `Cargo.toml`).
 
 use layout::{
-    assign_coordinates, assign_ranks, break_cycles, insert_dummy_nodes, order_layers,
-    route_edges, CoordAlgorithm, CoordConfig, EdgeChain, EdgeRoute, LayoutDirection, LayoutEdge,
-    LayoutError, LayoutGraph, LayoutNode, NodeType, RoutingStyle,
+    assign_coordinates, assign_ranks, break_cycles, insert_dummy_nodes, order_layers, route_edges,
+    CoordAlgorithm, CoordConfig, EdgeChain, EdgeRoute, LayoutDirection, LayoutEdge, LayoutError,
+    LayoutGraph, LayoutNode, NodeType, RoutingStyle,
 };
 use proptest::prelude::*;
 
@@ -65,8 +65,8 @@ const MAX_NODES: usize = 24;
 /// without letting proptest waste shrinking time near zero.
 fn arb_graph() -> impl Strategy<Value = LayoutGraph> {
     (1..=MAX_NODES).prop_flat_map(|n| {
-        let nodes = prop::collection::vec((4.0f32..120.0, 4.0f32..120.0), n..=n).prop_map(
-            move |sizes| {
+        let nodes =
+            prop::collection::vec((4.0f32..120.0, 4.0f32..120.0), n..=n).prop_map(move |sizes| {
                 sizes
                     .into_iter()
                     .enumerate()
@@ -78,8 +78,7 @@ fn arb_graph() -> impl Strategy<Value = LayoutGraph> {
                         ..Default::default()
                     })
                     .collect::<Vec<_>>()
-            },
-        );
+            });
 
         // Endpoints range over the full 0..n, so `from == to` (self-loops)
         // and repeated pairs (multi-edges) both show up naturally, rather
@@ -156,19 +155,20 @@ proptest! {
     /// of relying on a human noticing a missing node or edge.
     #[test]
     fn coordinates_are_always_finite((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
-        if let Ok((laid_out, _chains, routes)) = run_full_pipeline(graph, &config, sweeps, routing) {
-            for node in &laid_out.nodes {
-                prop_assert!(node.x.is_finite(), "node {} has non-finite x: {}", node.id, node.x);
-                prop_assert!(node.y.is_finite(), "node {} has non-finite y: {}", node.id, node.y);
-            }
-            for route in &routes {
-                for &(x, y) in &route.waypoints {
-                    prop_assert!(
-                        x.is_finite() && y.is_finite(),
-                        "route {}->{} has a non-finite waypoint ({}, {})",
-                        route.source, route.target, x, y
-                    );
-                }
+        let result = run_full_pipeline(graph, &config, sweeps, routing);
+        prop_assert!(result.is_ok(), "pipeline failed: {:?}", result.as_ref().err());
+        let (laid_out, _chains, routes) = result.unwrap();
+        for node in &laid_out.nodes {
+            prop_assert!(node.x.is_finite(), "node {} has non-finite x: {}", node.id, node.x);
+            prop_assert!(node.y.is_finite(), "node {} has non-finite y: {}", node.id, node.y);
+        }
+        for route in &routes {
+            for &(x, y) in &route.waypoints {
+                prop_assert!(
+                    x.is_finite() && y.is_finite(),
+                    "route {}->{} has a non-finite waypoint ({}, {})",
+                    route.source, route.target, x, y
+                );
             }
         }
     }
@@ -180,9 +180,10 @@ proptest! {
     /// `coordinates.rs` checks for one hand-picked case).
     #[test]
     fn every_chain_gets_exactly_one_route((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
-        if let Ok((_laid_out, chains, routes)) = run_full_pipeline(graph, &config, sweeps, routing) {
-            prop_assert_eq!(routes.len(), chains.len());
-        }
+        let result = run_full_pipeline(graph, &config, sweeps, routing);
+        prop_assert!(result.is_ok(), "pipeline failed: {:?}", result.as_ref().err());
+        let (_laid_out, chains, routes) = result.unwrap();
+        prop_assert_eq!(routes.len(), chains.len());
     }
 
     /// Every route has at least two waypoints (a start and an end).
@@ -191,14 +192,15 @@ proptest! {
     /// single-point or empty route.
     #[test]
     fn every_route_has_at_least_two_waypoints((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
-        if let Ok((_laid_out, _chains, routes)) = run_full_pipeline(graph, &config, sweeps, routing) {
-            for route in &routes {
-                prop_assert!(
-                    route.waypoints.len() >= 2,
-                    "route {}->{} has only {} waypoint(s)",
-                    route.source, route.target, route.waypoints.len()
-                );
-            }
+        let result = run_full_pipeline(graph, &config, sweeps, routing);
+        prop_assert!(result.is_ok(), "pipeline failed: {:?}", result.as_ref().err());
+        let (_laid_out, _chains, routes) = result.unwrap();
+        for route in &routes {
+            prop_assert!(
+                route.waypoints.len() >= 2,
+                "route {}->{} has only {} waypoint(s)",
+                route.source, route.target, route.waypoints.len()
+            );
         }
     }
 
@@ -211,26 +213,27 @@ proptest! {
     #[test]
     fn siblings_in_same_layer_never_overlap((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
         let is_lr = config.direction == LayoutDirection::LeftToRight;
-        if let Ok((laid_out, _chains, _routes)) = run_full_pipeline(graph, &config, sweeps, routing) {
-            let mut by_rank: std::collections::HashMap<usize, Vec<&LayoutNode>> = std::collections::HashMap::new();
-            for node in laid_out.nodes.iter().filter(|n| n.node_type == NodeType::Normal) {
-                if let Some(rank) = node.rank {
-                    by_rank.entry(rank).or_default().push(node);
-                }
+        let result = run_full_pipeline(graph, &config, sweeps, routing);
+        prop_assert!(result.is_ok(), "pipeline failed: {:?}", result.as_ref().err());
+        let (laid_out, _chains, _routes) = result.unwrap();
+        let mut by_rank: std::collections::HashMap<usize, Vec<&LayoutNode>> = std::collections::HashMap::new();
+        for node in laid_out.nodes.iter().filter(|n| n.node_type == NodeType::Normal) {
+            if let Some(rank) = node.rank {
+                by_rank.entry(rank).or_default().push(node);
             }
-            for nodes in by_rank.values() {
-                for i in 0..nodes.len() {
-                    for j in (i + 1)..nodes.len() {
-                        let (a, b) = (nodes[i], nodes[j]);
-                        let (a_pos, a_extent) = if is_lr { (a.y, a.height) } else { (a.x, a.width) };
-                        let (b_pos, b_extent) = if is_lr { (b.y, b.height) } else { (b.x, b.width) };
-                        let min_sep = a_extent / 2.0 + b_extent / 2.0;
-                        prop_assert!(
-                            (a_pos - b_pos).abs() >= min_sep - 0.01,
-                            "nodes {} and {} in the same layer overlap: positions {} and {}, need >= {} apart",
-                            a.id, b.id, a_pos, b_pos, min_sep
-                        );
-                    }
+        }
+        for nodes in by_rank.values() {
+            for i in 0..nodes.len() {
+                for j in (i + 1)..nodes.len() {
+                    let (a, b) = (nodes[i], nodes[j]);
+                    let (a_pos, a_extent) = if is_lr { (a.y, a.height) } else { (a.x, a.width) };
+                    let (b_pos, b_extent) = if is_lr { (b.y, b.height) } else { (b.x, b.width) };
+                    let min_sep = a_extent / 2.0 + b_extent / 2.0;
+                    prop_assert!(
+                        (a_pos - b_pos).abs() >= min_sep - 0.01,
+                        "nodes {} and {} in the same layer overlap: positions {} and {}, need >= {} apart",
+                        a.id, b.id, a_pos, b_pos, min_sep
+                    );
                 }
             }
         }
@@ -247,28 +250,53 @@ proptest! {
     fn pipeline_is_deterministic((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
         let first = run_full_pipeline(graph.clone(), &config, sweeps, routing);
         let second = run_full_pipeline(graph, &config, sweeps, routing);
-        match (first, second) {
-            (Ok((g1, _, r1)), Ok((g2, _, r2))) => {
-                prop_assert_eq!(g1.nodes.len(), g2.nodes.len());
-                for (n1, n2) in g1.nodes.iter().zip(g2.nodes.iter()) {
-                    prop_assert_eq!(n1.x.to_bits(), n2.x.to_bits());
-                    prop_assert_eq!(n1.y.to_bits(), n2.y.to_bits());
-                }
-                prop_assert_eq!(r1.len(), r2.len());
-                for (route1, route2) in r1.iter().zip(r2.iter()) {
-                    prop_assert_eq!(route1.waypoints.len(), route2.waypoints.len());
-                    for (&(x1, y1), &(x2, y2)) in route1.waypoints.iter().zip(route2.waypoints.iter()) {
-                        prop_assert_eq!(x1.to_bits(), x2.to_bits());
-                        prop_assert_eq!(y1.to_bits(), y2.to_bits());
-                    }
-                }
+        prop_assert!(first.is_ok(), "pipeline failed: {:?}", first.as_ref().err());
+        prop_assert!(second.is_ok(), "pipeline failed on identical rerun: {:?}", second.as_ref().err());
+        let (g1, _, r1) = first.unwrap();
+        let (g2, _, r2) = second.unwrap();
+        prop_assert_eq!(g1.nodes.len(), g2.nodes.len());
+        for (n1, n2) in g1.nodes.iter().zip(g2.nodes.iter()) {
+            prop_assert_eq!(n1.x.to_bits(), n2.x.to_bits());
+            prop_assert_eq!(n1.y.to_bits(), n2.y.to_bits());
+        }
+        prop_assert_eq!(r1.len(), r2.len());
+        for (route1, route2) in r1.iter().zip(r2.iter()) {
+            prop_assert_eq!(route1.waypoints.len(), route2.waypoints.len());
+            for (&(x1, y1), &(x2, y2)) in route1.waypoints.iter().zip(route2.waypoints.iter()) {
+                prop_assert_eq!(x1.to_bits(), x2.to_bits());
+                prop_assert_eq!(y1.to_bits(), y2.to_bits());
             }
-            (Err(e1), Err(e2)) => prop_assert_eq!(e1, e2),
-            (r1, r2) => prop_assert!(
-                false,
-                "pipeline result differs between two runs of the same input: ok={} vs ok={}",
-                r1.is_ok(), r2.is_ok()
-            ),
+        }
+    }
+
+    /// Coordinate assignment must preserve the layer ordering produced by
+    /// crossing reduction. `ranks.layers` is the authoritative intra-layer
+    /// order; if coordinates silently reverse two siblings, the layout can
+    /// get more crossings even though the ordering phase reported success.
+    #[test]
+    fn coordinates_preserve_layer_order((graph, (config, sweeps, routing)) in (arb_graph(), arb_config())) {
+        let is_lr = config.direction == LayoutDirection::LeftToRight;
+        let result = run_full_pipeline(graph, &config, sweeps, routing);
+        prop_assert!(result.is_ok(), "pipeline failed: {:?}", result.as_ref().err());
+        let (laid_out, _chains, _routes) = result.unwrap();
+
+        let mut by_rank: std::collections::HashMap<usize, Vec<&LayoutNode>> = std::collections::HashMap::new();
+        for node in laid_out.nodes.iter().filter(|n| n.node_type == NodeType::Normal) {
+            if let Some(rank) = node.rank {
+                by_rank.entry(rank).or_default().push(node);
+            }
+        }
+        for nodes in by_rank.values_mut() {
+            nodes.sort_by_key(|node| node.order.unwrap_or(usize::MAX));
+            for pair in nodes.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let (a_pos, b_pos) = if is_lr { (a.y, b.y) } else { (a.x, b.x) };
+                prop_assert!(
+                    a_pos <= b_pos + 0.01,
+                    "nodes {} and {} reversed layer order in coordinates: {} vs {}",
+                    a.id, b.id, a_pos, b_pos
+                );
+            }
         }
     }
 }

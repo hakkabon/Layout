@@ -20,9 +20,9 @@
 
 use crate::{
     assign_coordinates, assign_ranks_constrained, break_cycles, insert_dummy_nodes,
-    order_bipartite_layers, order_layers,
-    route_edges, CoordAlgorithm, CoordConfig, EdgeChain, LayoutDirection, LayoutEdge, LayoutError,
-    LayoutGraph, LayoutNode, NodeId, NodeType, RankConstraint, RoutingStyle,
+    order_bipartite_layers, order_layers, route_edges, CoordAlgorithm, CoordConfig, EdgeChain,
+    LayoutDirection, LayoutEdge, LayoutError, LayoutGraph, LayoutNode, NodeId, NodeType,
+    RankConstraint, RoutingStyle,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -351,7 +351,9 @@ pub fn layout_bipartite(
         }
         let node_ids: HashSet<u64> = nodes.iter().map(|node| node.id).collect();
         if node_ids.len() != nodes.len() {
-            return Err(FfiLayoutError::InvalidGraph("duplicate node id".to_string()));
+            return Err(FfiLayoutError::InvalidGraph(
+                "duplicate node id".to_string(),
+            ));
         }
         let u_count = partition_u.len();
         let v_count = partition_v.len();
@@ -493,7 +495,9 @@ fn run_pipeline(
         let _reversed = break_cycles(&mut graph);
     }
     let mut ranks = if bipartite_iterations.is_some() {
-        let mut ranks = crate::RankSystem { layers: vec![Vec::new(), Vec::new()] };
+        let mut ranks = crate::RankSystem {
+            layers: vec![Vec::new(), Vec::new()],
+        };
         for (node_id, constraint) in constraints.iter().enumerate() {
             let rank = match constraint {
                 Some(RankConstraint::Pinned(0)) => 0,
@@ -569,13 +573,25 @@ fn run_pipeline(
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
 
-    for n in graph.nodes.iter().filter(|n| n.node_type == NodeType::Normal) {
+    for n in graph
+        .nodes
+        .iter()
+        .filter(|n| n.node_type == NodeType::Normal)
+    {
         let half_w = n.width / 2.0;
         let half_h = n.height / 2.0;
-        if n.x - half_w < min_x { min_x = n.x - half_w; }
-        if n.x + half_w > max_x { max_x = n.x + half_w; }
-        if n.y - half_h < min_y { min_y = n.y - half_h; }
-        if n.y + half_h > max_y { max_y = n.y + half_h; }
+        if n.x - half_w < min_x {
+            min_x = n.x - half_w;
+        }
+        if n.x + half_w > max_x {
+            max_x = n.x + half_w;
+        }
+        if n.y - half_h < min_y {
+            min_y = n.y - half_h;
+        }
+        if n.y + half_h > max_y {
+            max_y = n.y + half_h;
+        }
     }
 
     // `routes` is produced from `chains` in order, so the label dimensions
@@ -632,7 +648,7 @@ fn run_pipeline(
             let mut segments = Vec::new();
             match config.routing {
                 FfiRoutingStyle::Bezier => {
-                    if pts.len() >= 4 && (pts.len() - 1) % 3 == 0 {
+                    if pts.len() >= 4 && (pts.len() - 1).is_multiple_of(3) {
                         let num_segments = (pts.len() - 1) / 3;
                         for s in 0..num_segments {
                             segments.push(FfiPathSegment::CubicCurve {
@@ -667,10 +683,19 @@ fn run_pipeline(
             }
 
             let ffi_arrowhead = r.arrowhead.map(|ah| FfiArrowhead {
-                tip: FfiPoint { x: ah.tip_x, y: ah.tip_y },
+                tip: FfiPoint {
+                    x: ah.tip_x,
+                    y: ah.tip_y,
+                },
                 angle: ah.angle,
-                left: FfiPoint { x: ah.left_x, y: ah.left_y },
-                right: FfiPoint { x: ah.right_x, y: ah.right_y },
+                left: FfiPoint {
+                    x: ah.left_x,
+                    y: ah.left_y,
+                },
+                right: FfiPoint {
+                    x: ah.right_x,
+                    y: ah.right_y,
+                },
             });
             let ffi_label_pos = r.label_pos.map(|(x, y)| FfiPoint { x, y });
 
@@ -712,8 +737,10 @@ fn validate_ffi_inputs(
         ));
     }
     for node in nodes {
-        if !node.width.is_finite() || node.width <= 0.0
-            || !node.height.is_finite() || node.height <= 0.0
+        if !node.width.is_finite()
+            || node.width <= 0.0
+            || !node.height.is_finite()
+            || node.height <= 0.0
         {
             return Err(FfiLayoutError::InvalidGraph(format!(
                 "node {} dimensions must be finite and positive",
@@ -787,11 +814,7 @@ mod tests {
 
     #[test]
     fn ffi_layout_pipeline_produces_valid_result() {
-        let nodes = vec![
-            node(100),
-            node(200),
-            node(300),
-        ];
+        let nodes = vec![node(100), node(200), node(300)];
         let edges = vec![
             edge(10, 100, 200),
             edge(20, 200, 300),
@@ -832,13 +855,8 @@ mod tests {
 
     #[test]
     fn ffi_layout_left_to_right_direction() {
-        let nodes = vec![
-            node(1),
-            node(2),
-        ];
-        let edges = vec![
-            edge(1, 1, 2),
-        ];
+        let nodes = vec![node(1), node(2)];
+        let edges = vec![edge(1, 1, 2)];
         let config = FfiConfig {
             h_gap: 20.0,
             v_gap: 40.0,
@@ -907,7 +925,10 @@ mod tests {
         let last = reversed.waypoints.last().unwrap();
         assert_eq!((arrowhead.tip.x, arrowhead.tip.y), (last.x, last.y));
         assert_eq!(arrowhead.tip.y, top.y + 10.0);
-        assert!(arrowhead.angle < 0.0, "2 -> 1 flows upward, arrow must point up");
+        assert!(
+            arrowhead.angle < 0.0,
+            "2 -> 1 flows upward, arrow must point up"
+        );
     }
 
     #[test]
@@ -977,7 +998,11 @@ mod tests {
         .unwrap();
 
         for position in &result.positions {
-            let expected = if position.id == 10 || position.id == 20 { 0 } else { 1 };
+            let expected = if position.id == 10 || position.id == 20 {
+                0
+            } else {
+                1
+            };
             assert_eq!(position.rank, expected);
         }
         let normalized = result.routes.iter().find(|route| route.id == 5).unwrap();
@@ -1028,16 +1053,7 @@ mod tests {
 
     #[test]
     fn bipartite_layout_accepts_empty_and_isolated_partitions() {
-        let empty = layout_bipartite(
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            false,
-            0,
-            config(),
-        )
-        .unwrap();
+        let empty = layout_bipartite(vec![], vec![], vec![], vec![], false, 0, config()).unwrap();
         assert!(empty.positions.is_empty());
         assert!(empty.routes.is_empty());
 
@@ -1052,8 +1068,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(isolated.positions.len(), 2);
-        assert_eq!(isolated.positions.iter().find(|p| p.id == 1).unwrap().rank, 0);
-        assert_eq!(isolated.positions.iter().find(|p| p.id == 2).unwrap().rank, 1);
+        assert_eq!(
+            isolated.positions.iter().find(|p| p.id == 1).unwrap().rank,
+            0
+        );
+        assert_eq!(
+            isolated.positions.iter().find(|p| p.id == 2).unwrap().rank,
+            1
+        );
     }
 
     #[test]

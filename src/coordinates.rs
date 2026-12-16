@@ -5,7 +5,10 @@
 //! - Weighted median relaxation (simpler, faster)
 //! - Brandes-Köpf alignment (produces more balanced layouts)
 
-use crate::types::{LayoutGraph, LayoutNode, RankSystem, NodeId, NodeType, EdgeChain, EdgeRoute, RoutingStyle, LayoutError, LayoutDirection, Arrowhead};
+use crate::types::{
+    Arrowhead, EdgeChain, EdgeRoute, LayoutDirection, LayoutError, LayoutGraph, LayoutNode, NodeId,
+    NodeType, RankSystem, RoutingStyle,
+};
 
 /// Configuration for coordinate assignment algorithms.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -56,9 +59,16 @@ pub enum CoordAlgorithm {
 ///
 /// # Errors
 /// Returns `LayoutError::DanglingEdge` if an edge references a node id
-/// outside `graph.nodes`, or `LayoutError::MissingRank` if `assign_ranks`
-/// hasn't been run.
-pub fn assign_coordinates(graph: &mut LayoutGraph, ranks: &RankSystem, config: &CoordConfig) -> Result<(), LayoutError> {
+/// outside `graph.nodes`, `LayoutError::MissingRank` if `assign_ranks`
+/// hasn't been run, or `LayoutError::InvalidRankSystem` if `ranks` disagrees
+/// with the nodes' rank fields.
+pub fn assign_coordinates(
+    graph: &mut LayoutGraph,
+    ranks: &RankSystem,
+    config: &CoordConfig,
+) -> Result<(), LayoutError> {
+    crate::validate::validate_rank_system(graph, ranks)?;
+
     let layer_count = ranks.layers.len();
 
     let is_lr = config.direction == LayoutDirection::LeftToRight;
@@ -69,7 +79,11 @@ pub fn assign_coordinates(graph: &mut LayoutGraph, ranks: &RankSystem, config: &
     for (layer_idx, layer) in ranks.layers.iter().enumerate() {
         for &node_id in layer {
             if node_id < graph.nodes.len() {
-                let extent = if is_lr { graph.nodes[node_id].width } else { graph.nodes[node_id].height };
+                let extent = if is_lr {
+                    graph.nodes[node_id].width
+                } else {
+                    graph.nodes[node_id].height
+                };
                 if extent > layer_extents[layer_idx] {
                     layer_extents[layer_idx] = extent;
                 }
@@ -94,9 +108,7 @@ pub fn assign_coordinates(graph: &mut LayoutGraph, ranks: &RankSystem, config: &
         CoordAlgorithm::MedianRelax => {
             median_relax_x_coords(graph, ranks, config.h_gap, config.relax_passes, is_lr)?
         }
-        CoordAlgorithm::BrandesKopf => {
-            brandes_kopf_x_coords(graph, ranks, config.h_gap, is_lr)?
-        }
+        CoordAlgorithm::BrandesKopf => brandes_kopf_x_coords(graph, ranks, config.h_gap, is_lr)?,
     };
 
     // Stage 3: Map canonical coordinates to X/Y and center the layout
@@ -118,10 +130,18 @@ pub fn assign_coordinates(graph: &mut LayoutGraph, ranks: &RankSystem, config: &
     for node in graph.nodes.iter() {
         let half_w = node.width / 2.0;
         let half_h = node.height / 2.0;
-        if node.x - half_w < min_x { min_x = node.x - half_w; }
-        if node.x + half_w > max_x { max_x = node.x + half_w; }
-        if node.y - half_h < min_y { min_y = node.y - half_h; }
-        if node.y + half_h > max_y { max_y = node.y + half_h; }
+        if node.x - half_w < min_x {
+            min_x = node.x - half_w;
+        }
+        if node.x + half_w > max_x {
+            max_x = node.x + half_w;
+        }
+        if node.y - half_h < min_y {
+            min_y = node.y - half_h;
+        }
+        if node.y + half_h > max_y {
+            max_y = node.y + half_h;
+        }
     }
 
     if min_x.is_finite() && max_x.is_finite() {
@@ -147,31 +167,27 @@ fn median_relax_x_coords(
 ) -> Result<Vec<f32>, LayoutError> {
     let n = graph.nodes.len();
     let mut x_coords: Vec<f32> = vec![0.0; n];
-    let mut extents: Vec<f32> = vec![0.0; n];
 
     // Initial placement based on order
     for layer in &ranks.layers {
         if layer.is_empty() {
             continue;
         }
-        let mut max_extent: f32 = 0.0;
-        for &node_id in layer {
-            if node_id < graph.nodes.len() {
-                let extent = if is_lr { graph.nodes[node_id].height } else { graph.nodes[node_id].width };
-                if extent > max_extent {
-                    max_extent = extent;
-                }
-                extents[node_id] = extent;
-            }
-        }
-
-        // Initial intra-layer placement
+        // Initial intra-layer placement. Use each node's own extent instead
+        // of the layer's maximum so one wide sibling does not leave large,
+        // unnecessary gaps between all the others.
         let mut x: f32 = 0.0;
+        let mut previous_extent: Option<f32> = None;
         for &node_id in layer {
-            if node_id < graph.nodes.len() {
-                x_coords[node_id] = x;
-                x += max_extent + h_gap;
+            let Some(node) = graph.nodes.get(node_id) else {
+                continue;
+            };
+            let extent = if is_lr { node.height } else { node.width };
+            if let Some(previous_extent) = previous_extent {
+                x += previous_extent / 2.0 + h_gap + extent / 2.0;
             }
+            x_coords[node_id] = x;
+            previous_extent = Some(extent);
         }
     }
 
@@ -180,10 +196,17 @@ fn median_relax_x_coords(
     let mut down_neighbors: Vec<Vec<NodeId>> = vec![Vec::new(); n];
 
     for edge in &graph.edges {
-        let from_node = graph.nodes.get(edge.from)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
-        let to_node = graph.nodes.get(edge.to)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
+        let from_node = graph
+            .nodes
+            .get(edge.from)
+            .ok_or(LayoutError::DanglingEdge {
+                from: edge.from,
+                to: edge.to,
+            })?;
+        let to_node = graph.nodes.get(edge.to).ok_or(LayoutError::DanglingEdge {
+            from: edge.from,
+            to: edge.to,
+        })?;
         let rank_from = from_node.rank.ok_or(LayoutError::MissingRank(edge.from))? as isize;
         let rank_to = to_node.rank.ok_or(LayoutError::MissingRank(edge.to))? as isize;
         if rank_to - rank_from == 1 {
@@ -195,56 +218,35 @@ fn median_relax_x_coords(
     // Median relaxation passes (alternating up/down)
     for pass in 0..relax_passes {
         let use_up = pass % 2 == 0;
-        let neighbors = if use_up { &up_neighbors } else { &down_neighbors };
+        let neighbors = if use_up {
+            &up_neighbors
+        } else {
+            &down_neighbors
+        };
 
         // Compute preferred x for each node (median of neighbors)
         let mut preferred_x: Vec<Option<f32>> = vec![None; n];
         for node_id in 0..n {
             let adj = &neighbors[node_id];
             if !adj.is_empty() {
-                let mut neighbor_x: Vec<f32> = adj.iter()
-                    .map(|&nb| x_coords[nb])
-                    .collect();
+                let mut neighbor_x: Vec<f32> = adj.iter().map(|&nb| x_coords[nb]).collect();
                 neighbor_x.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
                 let median_idx = neighbor_x.len() / 2;
                 preferred_x[node_id] = Some(neighbor_x[median_idx]);
             }
         }
 
-        // Compact each layer based on preferred x
-        for layer in &ranks.layers {
-            if layer.len() <= 1 {
-                continue;
-            }
-
-            // Sort by preferred x (stable, keeping original order for ties)
-            let mut sorted: Vec<(NodeId, f32)> = layer.iter()
-                .map(|&id| (id, preferred_x[id].unwrap_or(x_coords[id])))
-                .collect();
-            sorted.sort_by(|a, b| {
-                a.1.partial_cmp(&b.1)
-                    .unwrap_or_else(|| {
-                        let ord_a = graph.nodes[a.0].order.unwrap_or(0);
-                        let ord_b = graph.nodes[b.0].order.unwrap_or(0);
-                        ord_a.cmp(&ord_b)
-                    })
-            });
-
-            // Compact: place nodes respecting widths/extents and gaps
-            let mut x: f32 = 0.0;
-            let mut prev_extent: f32 = 0.0;
-            for (i, &(node_id, _)) in sorted.iter().enumerate() {
-                if i == 0 {
-                    x = preferred_x[node_id].unwrap_or(0.0);
-                } else {
-                    let min_x = x + prev_extent / 2.0 + extents[node_id] / 2.0 + h_gap;
-                    let pref = preferred_x[node_id].unwrap_or(x_coords[node_id]);
-                    x = pref.max(min_x);
-                }
-                x_coords[node_id] = x;
-                prev_extent = extents[node_id];
+        // Move each node toward its preferred x, then restore minimum spacing
+        // in the *existing* layer order. Sorting by preferred x here used to
+        // reorder siblings during coordinate assignment, silently undoing the
+        // crossing-minimized order from `order_layers` (and leaving
+        // `LayoutNode::order` disagreeing with the final coordinates).
+        for node_id in 0..n {
+            if let Some(preferred) = preferred_x[node_id] {
+                x_coords[node_id] = preferred;
             }
         }
+        repair_layer_spacing(&mut x_coords, graph, ranks, h_gap, is_lr);
     }
 
     Ok(x_coords)
@@ -264,10 +266,17 @@ fn brandes_kopf_x_coords(
     let mut down_neighbors: Vec<Vec<NodeId>> = vec![Vec::new(); n];
 
     for edge in &graph.edges {
-        let from_node = graph.nodes.get(edge.from)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
-        let to_node = graph.nodes.get(edge.to)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
+        let from_node = graph
+            .nodes
+            .get(edge.from)
+            .ok_or(LayoutError::DanglingEdge {
+                from: edge.from,
+                to: edge.to,
+            })?;
+        let to_node = graph.nodes.get(edge.to).ok_or(LayoutError::DanglingEdge {
+            from: edge.from,
+            to: edge.to,
+        })?;
         let rank_from = from_node.rank.ok_or(LayoutError::MissingRank(edge.from))? as isize;
         let rank_to = to_node.rank.ok_or(LayoutError::MissingRank(edge.to))? as isize;
         if rank_to - rank_from == 1 {
@@ -277,24 +286,63 @@ fn brandes_kopf_x_coords(
     }
 
     // Store four alignments
-    let mut x_coords: [Vec<f32>; 4] = [
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-    ];
+    let mut x_coords: [Vec<f32>; 4] = [vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]];
 
     // Alignment 0: Top-Left (process top-to-bottom, align left)
-    compute_alignment(&mut x_coords[0], graph, ranks, &up_neighbors, true, true, h_gap, is_lr);
+    compute_alignment(
+        &mut x_coords[0],
+        graph,
+        ranks,
+        &up_neighbors,
+        AlignmentOptions {
+            top_down: true,
+            align_left: true,
+            h_gap,
+            is_lr,
+        },
+    );
 
     // Alignment 1: Top-Right (process top-to-bottom, align right)
-    compute_alignment(&mut x_coords[1], graph, ranks, &up_neighbors, true, false, h_gap, is_lr);
+    compute_alignment(
+        &mut x_coords[1],
+        graph,
+        ranks,
+        &up_neighbors,
+        AlignmentOptions {
+            top_down: true,
+            align_left: false,
+            h_gap,
+            is_lr,
+        },
+    );
 
     // Alignment 2: Bottom-Left (process bottom-to-top, align left)
-    compute_alignment(&mut x_coords[2], graph, ranks, &down_neighbors, false, true, h_gap, is_lr);
+    compute_alignment(
+        &mut x_coords[2],
+        graph,
+        ranks,
+        &down_neighbors,
+        AlignmentOptions {
+            top_down: false,
+            align_left: true,
+            h_gap,
+            is_lr,
+        },
+    );
 
     // Alignment 3: Bottom-Right (process bottom-to-top, align right)
-    compute_alignment(&mut x_coords[3], graph, ranks, &down_neighbors, false, false, h_gap, is_lr);
+    compute_alignment(
+        &mut x_coords[3],
+        graph,
+        ranks,
+        &down_neighbors,
+        AlignmentOptions {
+            top_down: false,
+            align_left: false,
+            h_gap,
+            is_lr,
+        },
+    );
 
     // Average the four alignments
     let mut avg_x: Vec<f32> = vec![0.0; n];
@@ -326,14 +374,22 @@ fn brandes_kopf_x_coords(
     Ok(avg_x)
 }
 
-fn repair_layer_spacing(x: &mut [f32], graph: &LayoutGraph, ranks: &RankSystem, h_gap: f32, is_lr: bool) {
+fn repair_layer_spacing(
+    x: &mut [f32],
+    graph: &LayoutGraph,
+    ranks: &RankSystem,
+    h_gap: f32,
+    is_lr: bool,
+) {
     for layer in &ranks.layers {
         if layer.len() <= 1 {
             continue;
         }
-        let mut ordered: Vec<NodeId> = layer.clone();
-        ordered.sort_by_key(|&id| graph.nodes[id].order.unwrap_or(0));
-        ordered.retain(|&id| id < graph.nodes.len());
+        let ordered: Vec<NodeId> = layer
+            .iter()
+            .copied()
+            .filter(|&id| id < graph.nodes.len())
+            .collect();
         if ordered.len() <= 1 {
             continue;
         }
@@ -341,17 +397,27 @@ fn repair_layer_spacing(x: &mut [f32], graph: &LayoutGraph, ranks: &RankSystem, 
         let mut offsets: Vec<f32> = Vec::with_capacity(ordered.len());
         let mut cum = 0.0f32;
         for (i, &id) in ordered.iter().enumerate() {
-            let half = (if is_lr { graph.nodes[id].height } else { graph.nodes[id].width }) / 2.0;
+            let half = (if is_lr {
+                graph.nodes[id].height
+            } else {
+                graph.nodes[id].width
+            }) / 2.0;
             if i == 0 {
                 offsets.push(0.0);
             } else {
-                let prev_half = (if is_lr { graph.nodes[ordered[i - 1]].height } else { graph.nodes[ordered[i - 1]].width }) / 2.0;
+                let prev_half = (if is_lr {
+                    graph.nodes[ordered[i - 1]].height
+                } else {
+                    graph.nodes[ordered[i - 1]].width
+                }) / 2.0;
                 cum += prev_half + h_gap + half;
                 offsets.push(cum);
             }
         }
 
-        let adjusted: Vec<f32> = ordered.iter().zip(&offsets)
+        let adjusted: Vec<f32> = ordered
+            .iter()
+            .zip(&offsets)
             .map(|(&id, &off)| x[id] - off)
             .collect();
         let solved = isotonic_regression(&adjusted);
@@ -388,16 +454,28 @@ fn isotonic_regression(values: &[f32]) -> Vec<f32> {
     result
 }
 
+#[derive(Clone, Copy)]
+struct AlignmentOptions {
+    top_down: bool,
+    align_left: bool,
+    h_gap: f32,
+    is_lr: bool,
+}
+
 fn compute_alignment(
     x_out: &mut [f32],
     graph: &LayoutGraph,
     ranks: &RankSystem,
     neighbors: &[Vec<NodeId>],
-    top_down: bool,
-    align_left: bool,
-    h_gap: f32,
-    is_lr: bool,
+    options: AlignmentOptions,
 ) {
+    let AlignmentOptions {
+        top_down,
+        align_left,
+        h_gap,
+        is_lr,
+    } = options;
+
     let layer_indices: Vec<usize> = if top_down {
         (0..ranks.layers.len()).collect()
     } else {
@@ -439,8 +517,11 @@ fn compute_alignment(
             }
         }
 
-        let mut ordered_nodes: Vec<NodeId> = layer.clone();
-        ordered_nodes.sort_by_key(|&id| graph.nodes[id].order.unwrap_or(0));
+        // `ranks.layers` is the authoritative intra-layer order. Do not sort
+        // by `LayoutNode::order` here: it should already match, but using the
+        // layer directly keeps ordering correct even for callers that built
+        // `ranks` by hand (where `order` may be missing or stale).
+        let ordered_nodes = layer;
 
         if align_left {
             let mut prev_right: f32 = 0.0;
@@ -511,7 +592,7 @@ pub fn compute_arrowhead(waypoints: &[(f32, f32)], style: RoutingStyle) -> Optio
     let tip = *waypoints.last().unwrap();
     let (dx, dy) = match style {
         RoutingStyle::Bezier => {
-            if waypoints.len() >= 4 && (waypoints.len() - 1) % 3 == 0 {
+            if waypoints.len() >= 4 && (waypoints.len() - 1).is_multiple_of(3) {
                 let c2 = waypoints[waypoints.len() - 2];
                 let mut d_x = tip.0 - c2.0;
                 let mut d_y = tip.1 - c2.1;
@@ -710,10 +791,7 @@ impl LabelPlacement {
             .collect();
 
         let index = if bounds.len() > LABEL_EXACT_NODE_LIMIT {
-            Some(LabelBvhNode::build(
-                &bounds,
-                (0..bounds.len()).collect(),
-            ))
+            Some(LabelBvhNode::build(&bounds, (0..bounds.len()).collect()))
         } else {
             None
         };
@@ -747,22 +825,34 @@ impl LabelPlacement {
 
             for &t in &[0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8] {
                 let mt = 1.0 - t;
-                let mt2 = mt * mt; let mt3 = mt2 * mt;
-                let t2 = t * t; let t3 = t2 * t;
+                let mt2 = mt * mt;
+                let mt3 = mt2 * mt;
+                let t2 = t * t;
+                let t3 = t2 * t;
 
                 let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
                 let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
 
-                let tx = 3.0 * mt2 * (c1.0 - p0.0) + 6.0 * mt * t * (c2.0 - c1.0) + 3.0 * t2 * (p1.0 - c2.0);
-                let ty = 3.0 * mt2 * (c1.1 - p0.1) + 6.0 * mt * t * (c2.1 - c1.1) + 3.0 * t2 * (p1.1 - c2.1);
+                let tx = 3.0 * mt2 * (c1.0 - p0.0)
+                    + 6.0 * mt * t * (c2.0 - c1.0)
+                    + 3.0 * t2 * (p1.0 - c2.0);
+                let ty = 3.0 * mt2 * (c1.1 - p0.1)
+                    + 6.0 * mt * t * (c2.1 - c1.1)
+                    + 3.0 * t2 * (p1.1 - c2.1);
                 let len = tx.hypot(ty).max(1e-4);
 
-                samples.push(CurveSample { pos: (x, y), tangent: (tx / len, ty / len) });
+                samples.push(CurveSample {
+                    pos: (x, y),
+                    tangent: (tx / len, ty / len),
+                });
             }
         } else {
             // Polyline or multi-segment Bezier: Sample into a dense polyline first
             let mut dense_points = Vec::new();
-            if style == RoutingStyle::Bezier && waypoints.len() >= 4 && (waypoints.len() - 1) % 3 == 0 {
+            if style == RoutingStyle::Bezier
+                && waypoints.len() >= 4
+                && (waypoints.len() - 1).is_multiple_of(3)
+            {
                 let num_segments = (waypoints.len() - 1) / 3;
                 for s in 0..num_segments {
                     let p0 = waypoints[3 * s];
@@ -771,10 +861,15 @@ impl LabelPlacement {
                     let p1 = waypoints[3 * s + 3];
                     for i in 0..=20 {
                         let t = i as f32 / 20.0;
-                        let t2 = t * t; let t3 = t2 * t;
-                        let mt = 1.0 - t; let mt2 = mt * mt; let mt3 = mt2 * mt;
-                        let x = mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
-                        let y = mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
+                        let t2 = t * t;
+                        let t3 = t2 * t;
+                        let mt = 1.0 - t;
+                        let mt2 = mt * mt;
+                        let mt3 = mt2 * mt;
+                        let x =
+                            mt3 * p0.0 + 3.0 * mt2 * t * c1.0 + 3.0 * mt * t2 * c2.0 + t3 * p1.0;
+                        let y =
+                            mt3 * p0.1 + 3.0 * mt2 * t * c1.1 + 3.0 * mt * t2 * c2.1 + t3 * p1.1;
                         if dense_points.is_empty() || i > 0 {
                             dense_points.push((x, y));
                         }
@@ -786,7 +881,8 @@ impl LabelPlacement {
 
             let mut total_len = 0.0;
             for i in 0..dense_points.len() - 1 {
-                let d = (dense_points[i + 1].0 - dense_points[i].0).hypot(dense_points[i + 1].1 - dense_points[i].1);
+                let d = (dense_points[i + 1].0 - dense_points[i].0)
+                    .hypot(dense_points[i + 1].1 - dense_points[i].1);
                 total_len += d;
             }
 
@@ -802,7 +898,11 @@ impl LabelPlacement {
                     let seg_len = (p2.0 - p1.0).hypot(p2.1 - p1.1);
                     if accum + seg_len >= target_len || i == dense_points.len() - 2 {
                         let remain = (target_len - accum).max(0.0);
-                        let t = if seg_len > 1e-4 { remain / seg_len } else { 0.5 };
+                        let t = if seg_len > 1e-4 {
+                            remain / seg_len
+                        } else {
+                            0.5
+                        };
                         found_pos = (p1.0 + (p2.0 - p1.0) * t, p1.1 + (p2.1 - p1.1) * t);
                         let len = seg_len.max(1e-4);
                         found_tan = ((p2.0 - p1.0) / len, (p2.1 - p1.1) / len);
@@ -810,7 +910,10 @@ impl LabelPlacement {
                     }
                     accum += seg_len;
                 }
-                samples.push(CurveSample { pos: found_pos, tangent: found_tan });
+                samples.push(CurveSample {
+                    pos: found_pos,
+                    tangent: found_tan,
+                });
             }
         }
 
@@ -821,8 +924,14 @@ impl LabelPlacement {
         for sample in &samples {
             let nx = -sample.tangent.1;
             let ny = sample.tangent.0;
-            candidates.push((sample.pos.0 + nx * offset_dist, sample.pos.1 + ny * offset_dist));
-            candidates.push((sample.pos.0 - nx * offset_dist, sample.pos.1 - ny * offset_dist));
+            candidates.push((
+                sample.pos.0 + nx * offset_dist,
+                sample.pos.1 + ny * offset_dist,
+            ));
+            candidates.push((
+                sample.pos.0 - nx * offset_dist,
+                sample.pos.1 - ny * offset_dist,
+            ));
             candidates.push(sample.pos);
         }
 
@@ -894,14 +1003,16 @@ pub fn compute_label_position(
     graph: &LayoutGraph,
     style: RoutingStyle,
 ) -> Option<(f32, f32)> {
-    if label_size.is_none() {
-        return None;
-    }
+    label_size?;
     LabelPlacement::new(graph).position(waypoints, label_size, style)
 }
 
 /// Routes edges through the graph based on node positions and edge chains.
-pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyle) -> Result<Vec<EdgeRoute>, LayoutError> {
+pub fn route_edges(
+    graph: &LayoutGraph,
+    chains: &[EdgeChain],
+    style: RoutingStyle,
+) -> Result<Vec<EdgeRoute>, LayoutError> {
     use std::collections::HashMap;
 
     let mut routes = Vec::new();
@@ -911,7 +1022,10 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
     let mut pair_seen: HashMap<(NodeId, NodeId), usize> = HashMap::new();
 
     for chain in chains {
-        let p = (chain.source.min(chain.target), chain.source.max(chain.target));
+        let p = (
+            chain.source.min(chain.target),
+            chain.source.max(chain.target),
+        );
         *pair_counts.entry(p).or_insert(0) += 1;
     }
 
@@ -923,7 +1037,10 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         .then(|| LabelPlacement::new(graph));
 
     for chain in chains {
-        let p = (chain.source.min(chain.target), chain.source.max(chain.target));
+        let p = (
+            chain.source.min(chain.target),
+            chain.source.max(chain.target),
+        );
         let count = *pair_counts.get(&p).unwrap_or(&1);
         let idx = *pair_seen.entry(p).or_insert(0);
         pair_seen.insert(p, idx + 1);
@@ -935,8 +1052,13 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         };
 
         if chain.is_self_loop || chain.source == chain.target {
-            let node = graph.nodes.get(chain.source)
-                .ok_or(LayoutError::DanglingEdge { from: chain.source, to: chain.target })?;
+            let node = graph
+                .nodes
+                .get(chain.source)
+                .ok_or(LayoutError::DanglingEdge {
+                    from: chain.source,
+                    to: chain.target,
+                })?;
             let cx = node.x;
             let cy = node.y;
             let w = node.width.max(16.0);
@@ -944,12 +1066,22 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
             let r_offset = offset.abs() * 0.6;
 
             let p0 = (cx + w * 0.2, cy - h / 2.0);
-            let c1 = (cx + w * 0.6 + 15.0 + r_offset, cy - h / 2.0 - 25.0 - r_offset);
-            let c2 = (cx - w * 0.6 - 15.0 - r_offset, cy - h / 2.0 - 25.0 - r_offset);
+            let c1 = (
+                cx + w * 0.6 + 15.0 + r_offset,
+                cy - h / 2.0 - 25.0 - r_offset,
+            );
+            let c2 = (
+                cx - w * 0.6 - 15.0 - r_offset,
+                cy - h / 2.0 - 25.0 - r_offset,
+            );
             let p1 = (cx - w * 0.2, cy - h / 2.0);
 
             let loop_waypoints = match style {
-                RoutingStyle::Straight => vec![p0, ((p0.0 + p1.0) / 2.0, cy - h / 2.0 - 20.0 - r_offset), p1],
+                RoutingStyle::Straight => vec![
+                    p0,
+                    ((p0.0 + p1.0) / 2.0, cy - h / 2.0 - 20.0 - r_offset),
+                    p1,
+                ],
                 RoutingStyle::Orthogonal => vec![
                     p0,
                     (p0.0, cy - h / 2.0 - 15.0 - r_offset),
@@ -979,10 +1111,20 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
         // Extract waypoint coordinates from the chain
         let mut waypoints: Vec<(f32, f32)> = Vec::new();
 
-        let source_node = graph.nodes.get(chain.source)
-            .ok_or(LayoutError::DanglingEdge { from: chain.source, to: chain.target })?;
-        let target_node = graph.nodes.get(chain.target)
-            .ok_or(LayoutError::DanglingEdge { from: chain.source, to: chain.target })?;
+        let source_node = graph
+            .nodes
+            .get(chain.source)
+            .ok_or(LayoutError::DanglingEdge {
+                from: chain.source,
+                to: chain.target,
+            })?;
+        let target_node = graph
+            .nodes
+            .get(chain.target)
+            .ok_or(LayoutError::DanglingEdge {
+                from: chain.source,
+                to: chain.target,
+            })?;
 
         let dx_total = target_node.x - source_node.x;
         let dy_total = target_node.y - source_node.y;
@@ -1001,27 +1143,45 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
             } else {
                 chain.chain[i]
             };
-            let node = graph.nodes.get(node_id)
-                .ok_or(LayoutError::DanglingEdge { from: chain.source, to: chain.target })?;
+            let node = graph.nodes.get(node_id).ok_or(LayoutError::DanglingEdge {
+                from: chain.source,
+                to: chain.target,
+            })?;
             let cx = node.x;
             let cy = node.y;
 
             if i == 0 {
                 // Source attachment
                 if is_primarily_vertical {
-                    let y_att = if dy_total >= 0.0 { cy + node.height / 2.0 } else { cy - node.height / 2.0 };
+                    let y_att = if dy_total >= 0.0 {
+                        cy + node.height / 2.0
+                    } else {
+                        cy - node.height / 2.0
+                    };
                     waypoints.push((cx, y_att));
                 } else {
-                    let x_att = if dx_total >= 0.0 { cx + node.width / 2.0 } else { cx - node.width / 2.0 };
+                    let x_att = if dx_total >= 0.0 {
+                        cx + node.width / 2.0
+                    } else {
+                        cx - node.width / 2.0
+                    };
                     waypoints.push((x_att, cy));
                 }
             } else if i == chain_len - 1 {
                 // Target attachment
                 if is_primarily_vertical {
-                    let y_att = if dy_total >= 0.0 { cy - node.height / 2.0 } else { cy + node.height / 2.0 };
+                    let y_att = if dy_total >= 0.0 {
+                        cy - node.height / 2.0
+                    } else {
+                        cy + node.height / 2.0
+                    };
                     waypoints.push((cx, y_att));
                 } else {
-                    let x_att = if dx_total >= 0.0 { cx - node.width / 2.0 } else { cx + node.width / 2.0 };
+                    let x_att = if dx_total >= 0.0 {
+                        cx - node.width / 2.0
+                    } else {
+                        cx + node.width / 2.0
+                    };
                     waypoints.push((x_att, cy));
                 }
             } else {
@@ -1094,17 +1254,27 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
                         let p0 = waypoints[i];
                         let p1 = waypoints[i + 1];
 
-                        let p_prev = if i > 0 { waypoints[i - 1] } else {
+                        let p_prev = if i > 0 {
+                            waypoints[i - 1]
+                        } else {
                             (2.0 * p0.0 - p1.0, 2.0 * p0.1 - p1.1)
                         };
-                        let p_next = if i + 2 < waypoints.len() { waypoints[i + 2] } else {
+                        let p_next = if i + 2 < waypoints.len() {
+                            waypoints[i + 2]
+                        } else {
                             (2.0 * p1.0 - p0.0, 2.0 * p1.1 - p0.1)
                         };
 
+                        // Catmull-Rom -> cubic Bezier:
+                        //   c1 = p0 + (p1 - p_prev) / 6
+                        //   c2 = p1 - (p_next - p0) / 6
+                        // Using `p_next` for c1 here gives segment i the
+                        // tangent of segment i+1, which produces visible kinks
+                        // at dummy waypoints.
                         let tension = 1.0 / 6.0;
                         let c1 = (
-                            p0.0 + (p_next.0 - p_prev.0) * tension,
-                            p0.1 + (p_next.1 - p_prev.1) * tension,
+                            p0.0 + (p1.0 - p_prev.0) * tension,
+                            p0.1 + (p1.1 - p_prev.1) * tension,
                         );
                         let c2 = (
                             p1.0 - (p_next.0 - p0.0) * tension,
@@ -1145,7 +1315,7 @@ pub fn route_edges(graph: &LayoutGraph, chains: &[EdgeChain], style: RoutingStyl
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{LayoutNode, NodeType, LayoutEdge, RankSystem, EdgeChain};
+    use crate::types::{EdgeChain, LayoutEdge, LayoutNode, NodeType, RankSystem};
 
     fn node(id: NodeId) -> LayoutNode {
         LayoutNode {
@@ -1164,7 +1334,12 @@ mod tests {
     fn simple_graph_gets_coordinates_median_relax() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let ranks = RankSystem {
             layers: vec![vec![0], vec![1]],
@@ -1191,10 +1366,30 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 3, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 3, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let ranks = RankSystem {
@@ -1230,7 +1425,10 @@ mod tests {
         let mid_0_3 = (graph.nodes[0].x + graph.nodes[3].x) / 2.0;
         let mid_1_2 = (graph.nodes[1].x + graph.nodes[2].x) / 2.0;
         // Allow some tolerance for symmetry
-        assert!((mid_0_3 - mid_1_2).abs() < 10.0, "Diamond should be roughly symmetric");
+        assert!(
+            (mid_0_3 - mid_1_2).abs() < 10.0,
+            "Diamond should be roughly symmetric"
+        );
     }
 
     #[test]
@@ -1239,12 +1437,42 @@ mod tests {
         let base_graph = || LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3), node(4)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 3, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 4, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 4, reversed: false, label_size: None },
-                LayoutEdge { from: 3, to: 4, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 4,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 4,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 3,
+                    to: 4,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let ranks = RankSystem {
@@ -1389,9 +1617,15 @@ mod tests {
         // ... and enters node 0 through its bottom edge.
         assert_eq!(route.waypoints[1], (0.0, -80.0));
 
-        let arrowhead = route.arrowhead.as_ref().expect("straight route has an arrowhead");
+        let arrowhead = route
+            .arrowhead
+            .as_ref()
+            .expect("straight route has an arrowhead");
         assert_eq!((arrowhead.tip_x, arrowhead.tip_y), (0.0, -80.0));
-        assert!(arrowhead.angle < 0.0, "1 -> 0 flows upward, arrow must point up");
+        assert!(
+            arrowhead.angle < 0.0,
+            "1 -> 0 flows upward, arrow must point up"
+        );
     }
 
     #[test]
@@ -1492,7 +1726,10 @@ mod tests {
 
         let routes = route_edges(&graph, &chains, RoutingStyle::Bezier).unwrap();
         assert_eq!(routes.len(), 1);
-        assert!(routes[0].waypoints.len() >= 4, "Bezier should produce at least 4 waypoints");
+        assert!(
+            routes[0].waypoints.len() >= 4,
+            "Bezier should produce at least 4 waypoints"
+        );
     }
 
     #[test]
@@ -1513,7 +1750,11 @@ mod tests {
         let routes = route_edges(&graph, &chains, RoutingStyle::Bezier).unwrap();
         assert_eq!(routes.len(), 1);
         assert!(routes[0].is_self_loop);
-        assert_eq!(routes[0].waypoints.len(), 4, "Self loop Bezier should have 4 points (P0, C1, C2, P1)");
+        assert_eq!(
+            routes[0].waypoints.len(),
+            4,
+            "Self loop Bezier should have 4 points (P0, C1, C2, P1)"
+        );
     }
 
     #[test]
@@ -1551,7 +1792,12 @@ mod tests {
     fn left_to_right_layout_coordinates() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let ranks = RankSystem {
             layers: vec![vec![0], vec![1]],
@@ -1576,10 +1822,30 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 3, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 3, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         graph.nodes[0].rank = Some(0);
@@ -1610,7 +1876,10 @@ mod tests {
 
         let mid_0_3 = (graph.nodes[0].x + graph.nodes[3].x) / 2.0;
         let mid_1_2 = (graph.nodes[1].x + graph.nodes[2].x) / 2.0;
-        assert!((mid_0_3 - mid_1_2).abs() < 0.01, "diamond should be exactly symmetric");
+        assert!(
+            (mid_0_3 - mid_1_2).abs() < 0.01,
+            "diamond should be exactly symmetric"
+        );
     }
 
     /// Regression test for a bug the property suite in
@@ -1634,7 +1903,12 @@ mod tests {
         // relax pass actually moves something.
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
-            edges: vec![LayoutEdge { from: 1, to: 2, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 1,
+                to: 2,
+                reversed: false,
+                label_size: None,
+            }],
         };
         graph.nodes[0].width = 4.0;
         graph.nodes[1].width = 4.0;
@@ -1663,6 +1937,115 @@ mod tests {
             gap >= min_required - 0.01,
             "siblings must be at least half-width + h_gap apart, got gap={gap}, required={min_required}"
         );
+    }
+
+    #[test]
+    fn median_relax_preserves_crossing_minimized_layer_order() {
+        // Layer 1 is deliberately ordered [A, B] even though A's parent is to
+        // the right and B's parent is to the left. Coordinate assignment must
+        // not sort the layer by preferred x; that would swap A and B and undo
+        // the order chosen by crossing reduction.
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1), node(2), node(3)],
+            edges: vec![
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+            ],
+        };
+        graph.nodes[0].rank = Some(0);
+        graph.nodes[1].rank = Some(0);
+        graph.nodes[2].rank = Some(1);
+        graph.nodes[3].rank = Some(1);
+        graph.nodes[0].order = Some(0);
+        graph.nodes[1].order = Some(1);
+        graph.nodes[2].order = Some(0);
+        graph.nodes[3].order = Some(1);
+
+        let ranks = RankSystem {
+            layers: vec![vec![0, 1], vec![2, 3]],
+        };
+        let config = CoordConfig {
+            algorithm: CoordAlgorithm::MedianRelax,
+            h_gap: 20.0,
+            relax_passes: 2,
+            ..Default::default()
+        };
+        assign_coordinates(&mut graph, &ranks, &config).unwrap();
+
+        assert!(
+            graph.nodes[2].x < graph.nodes[3].x,
+            "median relaxation reordered layer 1: A.x={}, B.x={}",
+            graph.nodes[2].x,
+            graph.nodes[3].x
+        );
+    }
+
+    #[test]
+    fn bezier_routes_are_smooth_across_dummy_waypoints() {
+        let mut source = node(0);
+        source.y = -150.0;
+        source.height = 20.0;
+
+        let mut dummy_one = node(1);
+        dummy_one.node_type = NodeType::Dummy;
+        dummy_one.x = 100.0;
+        dummy_one.y = -50.0;
+        dummy_one.width = 0.0;
+        dummy_one.height = 0.0;
+
+        let mut dummy_two = node(2);
+        dummy_two.node_type = NodeType::Dummy;
+        dummy_two.y = 50.0;
+        dummy_two.width = 0.0;
+        dummy_two.height = 0.0;
+
+        let mut target = node(3);
+        target.y = 150.0;
+        target.height = 20.0;
+
+        let graph = LayoutGraph {
+            nodes: vec![source, dummy_one, dummy_two, target],
+            edges: vec![],
+        };
+        let chains = vec![EdgeChain {
+            source: 0,
+            target: 3,
+            reversed: false,
+            is_self_loop: false,
+            label_size: None,
+            chain: vec![0, 1, 2, 3],
+        }];
+
+        let routes = route_edges(&graph, &chains, RoutingStyle::Bezier).unwrap();
+        let points = &routes[0].waypoints;
+        assert_eq!(points.len(), 10, "three cubic segments are expected");
+
+        for junction in 1..3 {
+            let point = points[3 * junction];
+            let incoming = (
+                point.0 - points[3 * junction - 1].0,
+                point.1 - points[3 * junction - 1].1,
+            );
+            let outgoing = (
+                points[3 * junction + 1].0 - point.0,
+                points[3 * junction + 1].1 - point.1,
+            );
+            assert!(
+                (incoming.0 - outgoing.0).abs() < 1e-3
+                    && (incoming.1 - outgoing.1).abs() < 1e-3,
+                "bezier tangent is discontinuous at junction {junction}: {incoming:?} vs {outgoing:?}"
+            );
+        }
     }
 
     fn test_graph_with_normal_nodes(count: usize) -> LayoutGraph {

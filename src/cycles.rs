@@ -24,10 +24,14 @@ pub fn break_cycles(graph: &mut LayoutGraph) -> Vec<usize> {
     let mut color = vec![0u8; n];
     let mut reversed_indices = Vec::new();
 
-    // Build adjacency list: node -> Vec<(neighbor, edge_index)>
+    // Build adjacency list: node -> Vec<(neighbor, edge_index)>.
+    // Self-loops are deliberately skipped: reversing one is a no-op, and
+    // marking it `reversed` would falsely imply that cycle breaking handled
+    // it. `assign_ranks` reports `SelfLoop` separately, which tells callers
+    // to run `extract_self_loops` before ranking.
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     for (idx, edge) in graph.edges.iter().enumerate() {
-        if edge.from < n && edge.to < n {
+        if edge.from != edge.to && edge.from < n && edge.to < n {
             adj[edge.from].push((edge.to, idx));
         }
     }
@@ -71,7 +75,7 @@ pub fn break_cycles(graph: &mut LayoutGraph) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{LayoutNode, NodeType, LayoutEdge};
+    use crate::types::{LayoutEdge, LayoutNode, NodeType};
 
     fn node(id: usize) -> LayoutNode {
         LayoutNode {
@@ -91,8 +95,18 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let reversed = break_cycles(&mut graph);
@@ -107,9 +121,24 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 0, reversed: false, label_size: None }, // closes cycle
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 0,
+                    reversed: false,
+                    label_size: None,
+                }, // closes cycle
             ],
         };
         let reversed = break_cycles(&mut graph);
@@ -120,14 +149,61 @@ mod tests {
     }
 
     #[test]
+    fn self_loops_are_not_treated_as_reversible_back_edges() {
+        let mut graph = LayoutGraph {
+            nodes: vec![node(0), node(1)],
+            edges: vec![
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+            ],
+        };
+
+        let reversed = break_cycles(&mut graph);
+
+        assert!(reversed.is_empty());
+        assert_eq!((graph.edges[1].from, graph.edges[1].to), (1, 1));
+        assert!(!graph.edges[1].reversed);
+    }
+
+    #[test]
     fn diamond_graph_unchanged() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None },
-                LayoutEdge { from: 0, to: 2, reversed: false, label_size: None },
-                LayoutEdge { from: 1, to: 3, reversed: false, label_size: None },
-                LayoutEdge { from: 2, to: 3, reversed: false, label_size: None },
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 0,
+                    to: 2,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 1,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
+                LayoutEdge {
+                    from: 2,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                },
             ],
         };
         let reversed = break_cycles(&mut graph);

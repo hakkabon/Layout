@@ -40,7 +40,7 @@ Assigns nodes to ranks (layers) using longest-path ranking, which minimizes the 
 
 ### Dummy Node Insertion
 
-**Function:** `insert_dummy_nodes(graph, ranks) -> Result<Vec<EdgeChain>, LayoutError>`
+**Function:** `insert_dummy_nodes(graph, &mut ranks) -> Result<Vec<EdgeChain>, LayoutError>`
 
 Splits long edges (spanning multiple ranks) into chains of single-rank segments by inserting dummy nodes. Takes `ranks` by `&mut` because new dummy nodes are appended to their layer as they're created.
 
@@ -50,9 +50,9 @@ Splits long edges (spanning multiple ranks) into chains of single-rank segments 
 
 ### Layer Ordering
 
-**Function:** `order_layers(graph, ranks, sweeps) -> Result<(), LayoutError>`
+**Function:** `order_layers(graph, &mut ranks, sweeps) -> Result<(), LayoutError>`
 
-Orders nodes within each layer to minimize edge crossings using the barycentric heuristic with median-based refinement, followed by a bounded transpose cleanup pass. Transpose is capped at 100 passes for ordinary graphs, with a total per-sweep budget of `MAX_TRANSPOSE_NODE_VISITS` node visits; very large graphs therefore get fewer cleanup passes instead of spending unbounded time there.
+Orders nodes within each layer to minimize edge crossings using the barycentric heuristic, followed by a bounded transpose cleanup pass. The best ordering seen across all sweeps is kept, so a late sweep cannot make the result worse than an earlier one. Transpose is capped at 100 passes for ordinary graphs, with a total per-sweep budget of `MAX_TRANSPOSE_NODE_VISITS` node visits; very large graphs therefore get fewer cleanup passes instead of spending unbounded time there.
 
 - **Algorithm:** Barycentric ordering with median relaxation
 - **Complexity:** O(N + E) per barycenter sweep; the transpose pass adds at most `MAX_TRANSPOSE_PASSES` additional O(N) sweeps, bounded by the node-visit budget
@@ -67,6 +67,9 @@ Assigns x/y coordinates to nodes. Supports two algorithms:
 #### Median Relaxation (Default)
 
 Simpler and faster, uses weighted median relaxation with compaction.
+The layer order chosen by `order_layers` is preserved: preferred positions are
+applied through an isotonic-regression spacing repair, never by re-sorting
+siblings.
 
 - **Complexity:** O((N + E) · passes)
 - **Best for:** Quick layouts, smaller graphs
@@ -101,7 +104,7 @@ drops the long-range tie-breaking term, not collision checks.
 ## Usage Example
 
 ```rust
-use layout_engine::*;
+use layout::*;
 
 // Build your graph. `add_node` assigns a dense NodeId automatically —
 // every phase below indexes nodes directly by id, so ids must match their
@@ -109,7 +112,7 @@ use layout_engine::*;
 let mut graph = LayoutGraph::default();
 let a = graph.add_node(LayoutNode { width: 50.0, height: 30.0, ..Default::default() });
 let b = graph.add_node(LayoutNode { width: 50.0, height: 30.0, ..Default::default() });
-graph.edges.push(LayoutEdge { from: a, to: b, reversed: false });
+graph.edges.push(LayoutEdge { from: a, to: b, reversed: false, label_size: None });
 
 // Optional: pull out self-loops before ranking. Sugiyama ranking has no
 // way to place a self-loop (from == to); leaving one in place causes
@@ -150,10 +153,12 @@ let routes = route_edges(&graph, &chains, RoutingStyle::Bezier)?;
 Every phase after `break_cycles` returns `Result<_, LayoutError>`: `CyclicGraph`
 if a cycle survives cycle breaking, `InvalidNodeId`/`DanglingEdge` if the
 graph violates the dense-id invariant, `SelfLoop` if a self-loop edge wasn't
-extracted first, or `MissingRank` if a phase runs before `assign_ranks`. You
-can also call `validate_graph(&graph)` explicitly up front — `assign_ranks`
-already does this internally, so it's mainly useful for surfacing a bad
-graph earlier, before you've done any other work.
+extracted first, `MissingRank` if a phase runs before `assign_ranks`, or
+`InvalidRankSystem` if the supplied rank layers disagree with the nodes' rank
+fields. You can also call `validate_graph(&graph)` and
+`validate_rank_system(&graph, &ranks)` explicitly up front — `assign_ranks`
+and the later phases already do this internally, so it's mainly useful for
+surfacing a bad graph earlier, before you've done any other work.
 
 ## Configuration
 
@@ -190,12 +195,12 @@ graph earlier, before you've done any other work.
 src/
 ├── coordinates.rs  — Coordinate assignment and edge routing
 ├── crossings.rs    — Layer ordering (crossing minimization)
-├── cycles.rs       — Cycle breaking (DFS back-edge reversal)       
+├── cycles.rs       — Cycle breaking (DFS back-edge reversal)
 ├── dummy_nodes.rs  — Dummy node insertion (edge splitting)
 ├── lib.rs          — Module declarations and re-exports
-├── ranks.rs.       — Rank assignment (longest-path)
-├── types.rs        — Shared types (LayoutNode, LayoutEdge, etc.)  
-└── validate.rs     — Graph validation utilities
+├── ranks.rs        — Rank assignment (longest-path)
+├── types.rs        — Shared types (LayoutNode, LayoutEdge, etc.)
+└── validate.rs     — Graph and rank-system validation
 ```
 
 ## Algorithm Comparison
@@ -222,7 +227,7 @@ The Brandes-Köpf-inspired algorithm produces more balanced layouts than median 
 Enables `Serialize`/`Deserialize` on all public types (`LayoutGraph`, `LayoutNode`, `LayoutEdge`, `RankSystem`, `EdgeChain`, `EdgeRoute`, `CoordConfig`, `LayoutError`, etc.):
 
 ```toml
-layout_engine = { path = "...", features = ["serde"] }
+layout = { path = "...", features = ["serde"] }
 ```
 
 Useful as a quick JSON bridge to another language (e.g. serialize a `LayoutGraph` + `Vec<EdgeRoute>` to JSON and decode it into `Codable` structs on the Swift side) before committing to a binding generator, or as a format for golden-file tests.

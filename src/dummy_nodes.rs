@@ -3,9 +3,9 @@
 //! Splits long edges (edges spanning multiple ranks) into chains of
 //! single-rank edges by inserting dummy nodes. This is required before
 //! the crossing-reduction, which only handles adjacent-layer edges.
- 
-use crate::types::{LayoutGraph, LayoutNode, NodeType, LayoutEdge, EdgeChain, LayoutError};
- 
+
+use crate::types::{EdgeChain, LayoutEdge, LayoutError, LayoutGraph, LayoutNode, NodeType};
+
 /// Inserts dummy nodes for edges that span more than one rank.
 ///
 /// Returns a vector of `EdgeChain` structures tracking how each original
@@ -13,8 +13,10 @@ use crate::types::{LayoutGraph, LayoutNode, NodeType, LayoutEdge, EdgeChain, Lay
 ///
 /// # Errors
 /// Returns `LayoutError::DanglingEdge` if an edge references a node id
-/// outside `graph.nodes`, or `LayoutError::MissingRank` if `assign_ranks`
-/// hasn't been run (or a node was added afterward without a rank).
+/// outside `graph.nodes`, `LayoutError::MissingRank` if `assign_ranks`
+/// hasn't been run (or a node was added afterward without a rank), or
+/// `LayoutError::InvalidRankSystem` if `ranks` disagrees with the nodes'
+/// rank fields.
 ///
 /// # Complexity
 /// O(E · S) where E is the number of edges and S is the average edge span.
@@ -22,15 +24,24 @@ pub fn insert_dummy_nodes(
     graph: &mut LayoutGraph,
     ranks: &mut crate::types::RankSystem,
 ) -> Result<Vec<EdgeChain>, LayoutError> {
+    crate::validate::validate_rank_system(graph, ranks)?;
+
     let mut chains = Vec::new();
     let mut new_edges = Vec::new();
 
     // Process each edge
     for edge in &graph.edges {
-        let from_node = graph.nodes.get(edge.from)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
-        let to_node = graph.nodes.get(edge.to)
-            .ok_or(LayoutError::DanglingEdge { from: edge.from, to: edge.to })?;
+        let from_node = graph
+            .nodes
+            .get(edge.from)
+            .ok_or(LayoutError::DanglingEdge {
+                from: edge.from,
+                to: edge.to,
+            })?;
+        let to_node = graph.nodes.get(edge.to).ok_or(LayoutError::DanglingEdge {
+            from: edge.from,
+            to: edge.to,
+        })?;
         let rank_from = from_node.rank.ok_or(LayoutError::MissingRank(edge.from))?;
         let rank_to = to_node.rank.ok_or(LayoutError::MissingRank(edge.to))?;
         let span = rank_to as isize - rank_from as isize;
@@ -166,7 +177,7 @@ pub fn insert_dummy_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{LayoutNode, NodeType, LayoutEdge, RankSystem, NodeId};
+    use crate::types::{LayoutEdge, LayoutNode, NodeId, NodeType, RankSystem};
 
     fn node(id: NodeId) -> LayoutNode {
         LayoutNode {
@@ -185,7 +196,12 @@ mod tests {
     fn short_edge_unchanged() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let mut ranks = RankSystem {
             layers: vec![vec![0], vec![1]],
@@ -205,7 +221,12 @@ mod tests {
     fn long_edge_gets_dummies() {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let mut ranks = RankSystem {
             layers: vec![vec![0], vec![], vec![], vec![1]],
@@ -228,15 +249,26 @@ mod tests {
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1), node(2), node(3)],
             edges: vec![
-                LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }, // short: rank 0->1
-                LayoutEdge { from: 0, to: 3, reversed: false, label_size: None }, // long: rank 0->3
+                LayoutEdge {
+                    from: 0,
+                    to: 1,
+                    reversed: false,
+                    label_size: None,
+                }, // short: rank 0->1
+                LayoutEdge {
+                    from: 0,
+                    to: 3,
+                    reversed: false,
+                    label_size: None,
+                }, // long: rank 0->3
             ],
         };
         let mut ranks = RankSystem {
-            layers: vec![vec![0], vec![1], vec![], vec![3]],
+            layers: vec![vec![0], vec![1], vec![2], vec![3]],
         };
         graph.nodes[0].rank = Some(0);
         graph.nodes[1].rank = Some(1);
+        graph.nodes[2].rank = Some(2);
         graph.nodes[3].rank = Some(3);
 
         let chains = insert_dummy_nodes(&mut graph, &mut ranks).unwrap();
@@ -255,7 +287,12 @@ mod tests {
         // report LayoutError::MissingRank.
         let mut graph = LayoutGraph {
             nodes: vec![node(0), node(1)],
-            edges: vec![LayoutEdge { from: 0, to: 1, reversed: false, label_size: None }],
+            edges: vec![LayoutEdge {
+                from: 0,
+                to: 1,
+                reversed: false,
+                label_size: None,
+            }],
         };
         let mut ranks = RankSystem { layers: vec![] };
         // Note: node ranks are never set here.
